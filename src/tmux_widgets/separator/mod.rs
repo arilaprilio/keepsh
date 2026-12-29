@@ -19,11 +19,9 @@ impl TmuxSeparator {
     pub fn new(orientation: &Orientation, handle_size: i32, position: i32) -> Self {
         let (separator_orientation, cursor) = match orientation {
             Orientation::Horizontal => (Orientation::Vertical, "col-resize"),
-            Orientation::Vertical => (Orientation::Horizontal, "row-resize"),
-            _ => panic!("Unable to invert orientation to create separator"),
+            _ => (Orientation::Horizontal, "row-resize"),
         };
 
-        // Create separator widget
         let separator = GtkSeparator::new(separator_orientation);
 
         let bin: Self = Object::builder().build();
@@ -31,11 +29,9 @@ impl TmuxSeparator {
         bin.set_child(Some(&separator));
         bin.set_css_classes(&["separator_container"]);
 
-        // Calculate Handle size and apply margins
-        // Since each VTE widget also has a fixed padding of 1 px for each direction,
-        // we subtract 2
-        let handle_size = handle_size - 2;
-        let margin_size = handle_size - SPLIT_VISUAL_WIDTH;
+        // Each VTE widget has 1px internal padding per side; keep margins non-negative.
+        let handle_size = (handle_size - 2).max(SPLIT_VISUAL_WIDTH);
+        let margin_size = (handle_size - SPLIT_VISUAL_WIDTH).max(0);
         let first_half = margin_size / 2;
         let second_half = margin_size - first_half;
         if separator_orientation == Orientation::Horizontal {
@@ -48,13 +44,10 @@ impl TmuxSeparator {
 
         bin.set_position(position);
 
-        // Change the cursor when hovering separator and container
-        let cursor = Cursor::from_name(cursor, None);
-        if let Some(cursor) = cursor.as_ref() {
+        if let Some(cursor) = Cursor::from_name(cursor, None) {
             bin.set_cursor(Some(&cursor));
         }
 
-        // Add ability to drag
         let drag = GestureDrag::new();
         drag.connect_drag_begin(glib::clone!(
             #[weak]
@@ -76,16 +69,17 @@ impl TmuxSeparator {
             #[weak]
             bin,
             move |drag, _, _| {
-                if let Some(window) = drag.widget().unwrap().root() {
-                    if let Ok(window) = window.downcast::<IvyTmuxWindow>() {
-                        let imp = bin.imp();
-                        let old_position = imp.position_before_drag.get();
-                        let new_position = imp.position.get();
-                        if new_position == old_position {
-                            return;
+                if let Some(widget) = drag.widget() {
+                    if let Some(window) = widget.root() {
+                        if let Ok(window) = window.downcast::<IvyTmuxWindow>() {
+                            let imp = bin.imp();
+                            let old_position = imp.position_before_drag.get();
+                            let new_position = imp.position.get();
+                            if new_position == old_position {
+                                return;
+                            }
+                            window.separator_drag_sync(&bin, new_position - old_position);
                         }
-                        // Sync the change back to Tmux
-                        window.separator_drag_sync(&bin, new_position - old_position);
                     }
                 }
             }
@@ -121,74 +115,61 @@ impl TmuxSeparator {
 fn get_opposite_orientation(orientation: Orientation) -> Orientation {
     match orientation {
         Orientation::Horizontal => Orientation::Vertical,
-        Orientation::Vertical => Orientation::Horizontal,
-        _ => panic!("What the fuck is this orientation"),
+        _ => Orientation::Horizontal,
     }
 }
 
 #[inline]
 fn drag_update(separator: &TmuxSeparator, offset_x: f64, offset_y: f64) {
     let old_position = separator.get_position();
-    // Account for 1px of internal padding
-    let handle_width = (separator.get_handle_width() + 2) as f64;
+    let handle_width = (separator.get_handle_width() + 2).max(1) as f64;
 
     let new_position = match separator.orientation() {
-        Orientation::Vertical => {
-            let offset = offset_x / handle_width;
-            old_position + (offset.round() as i32)
-        }
-        _ => {
-            let offset = offset_y / handle_width;
-            old_position + (offset.round() as i32)
-        }
+        Orientation::Vertical => old_position + ((offset_x / handle_width).round() as i32),
+        _ => old_position + ((offset_y / handle_width).round() as i32),
     };
 
-    // If the position did not change, we can stop now
     if new_position == old_position {
         return;
     }
 
-    // We need to check that this new position does not overlap with previous Separator
-    let prev_separator = separator.prev_sibling().unwrap().prev_sibling();
-    if let Some(prev_separator) = prev_separator {
-        let prev_separator: TmuxSeparator = prev_separator.downcast().unwrap();
-        if new_position < prev_separator.get_position() + 2 {
-            return;
+    let Some(prev_pane) = separator.prev_sibling() else {
+        return;
+    };
+    if let Some(prev_separator) = prev_pane.prev_sibling() {
+        if let Ok(prev_separator) = prev_separator.downcast::<TmuxSeparator>() {
+            if new_position < prev_separator.get_position() + 2 {
+                return;
+            }
         }
-    } else {
-        // We are the first separator
-        if new_position < 1 {
-            return;
-        }
+    } else if new_position < 1 {
+        return;
     }
 
-    // We need to check that this new position does not overlap with next Separator
-    let next_separator = separator.next_sibling().unwrap().next_sibling();
-    // We remember parent as an optimization
-    let parent = if let Some(next_separator) = next_separator {
-        let next_separator: TmuxSeparator = next_separator.downcast().unwrap();
-        if new_position > next_separator.get_position() - 2 {
-            return;
+    let Some(next_pane) = separator.next_sibling() else {
+        return;
+    };
+    let Some(parent) = separator.parent() else {
+        return;
+    };
+    if let Some(next_separator) = next_pane.next_sibling() {
+        if let Ok(next_separator) = next_separator.downcast::<TmuxSeparator>() {
+            if new_position > next_separator.get_position() - 2 {
+                return;
+            }
         }
-        separator.parent().unwrap()
     } else {
-        // We are the last separator, ensure we don't overlap the parent
-        let parent = separator.parent().unwrap();
         let allocation = parent.allocation();
         let parent_size = match separator.orientation() {
             Orientation::Vertical => allocation.width() as f64 / handle_width,
             _ => allocation.height() as f64 / handle_width,
         };
-        let parent_size = parent_size.round() as i32;
-
-        if new_position > parent_size - 2 {
+        if new_position > (parent_size.round() as i32) - 2 {
             return;
         }
+    }
 
-        parent
-    };
-
-    debug!("TmuxSeparator: drag to new_position {}", new_position);
+    debug!("TmuxSeparator dragged to {}", new_position);
     separator.set_position(new_position);
     parent.queue_allocate();
 }

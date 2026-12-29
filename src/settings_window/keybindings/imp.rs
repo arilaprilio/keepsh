@@ -20,7 +20,7 @@ pub struct KeybindingPage {
 // The central trait for subclassing a GObject
 #[glib::object_subclass]
 impl ObjectSubclass for KeybindingPage {
-    const NAME: &'static str = "MyGtkAppCustomButton";
+    const NAME: &'static str = "KeepshKeybindingPage";
     type Type = super::KeybindingPage;
     type ParentType = libadwaita::PreferencesPage;
 }
@@ -56,10 +56,12 @@ impl KeybindingPage {
 
     pub fn update_label_text(&self, idx: usize, begin_listen: bool) {
         let keybindings = self.keybindings.borrow();
-        let (keybinding, label) = keybindings.get(idx).unwrap();
+        let Some((keybinding, label)) = keybindings.get(idx) else {
+            return;
+        };
 
         if begin_listen {
-            label.set_label("Enter new keybinding...");
+            label.set_label("Press new shortcut...");
         } else {
             set_text_from_trigger(label, &keybinding.trigger);
         }

@@ -7,7 +7,7 @@ use gtk4::Widget;
 use libadwaita::{glib, prelude::*, TabView};
 use log::debug;
 
-use crate::{helpers::borrow_clone, modals::spawn_rename_modal};
+use crate::{helpers::try_borrow_clone, modals::spawn_rename_modal};
 
 use self::imp::Zoomed;
 
@@ -35,24 +35,44 @@ impl TmuxTopLevel {
         self.imp().tab_id.get()
     }
 
-    pub fn zoom(&self, term_id: u32, terminal: TmuxTerminal) -> Zoomed {
-        // Remove Terminal from its parent Container
-        let container: TmuxContainer = terminal.parent().unwrap().downcast().unwrap();
+    pub fn pane_count(&self) -> u32 {
+        self.imp().terminals.borrow().len() as u32
+    }
+
+    pub fn active_terminal(&self) -> Option<TmuxTerminal> {
+        let imp = self.imp();
+        let focused = imp.focused_terminal.get();
+        let terminals = imp.terminals.borrow();
+        terminals
+            .iter()
+            .find(|t| t.id() == focused)
+            .or_else(|| terminals.first())
+            .cloned()
+    }
+
+    pub fn tab_title(&self) -> String {
+        let Some(tab_view) = try_borrow_clone(&self.imp().tab_view) else {
+            return format!("Terminal {}", self.tab_id());
+        };
+        tab_view.page(self).title().to_string()
+    }
+
+    pub fn zoom(&self, term_id: u32, terminal: TmuxTerminal) -> Option<Zoomed> {
+        let container: TmuxContainer = terminal.parent()?.downcast().ok()?;
         let previous_sibling = terminal.prev_sibling();
         terminal.unparent();
 
-        // Remove root Container and replace it with Terminal
-        let root_container: TmuxContainer = self.child().unwrap().downcast().unwrap();
+        let root_container: TmuxContainer = self.child()?.downcast().ok()?;
         self.set_child(Some(&terminal));
         terminal.grab_focus();
 
-        Zoomed {
+        Some(Zoomed {
             term_id,
-            terminal: terminal,
+            terminal,
             root_container,
             terminal_container: container,
             previous_sibling,
-        }
+        })
     }
 
     pub fn unzoom(&self, z: Zoomed) {
@@ -68,12 +88,16 @@ impl TmuxTopLevel {
         let pane_id = terminal.id();
         let imp = self.imp();
 
-        let mut terminals_vec = imp.terminals.borrow_mut();
-        terminals_vec.push(terminal.clone());
+        {
+            let mut terminals_vec = imp.terminals.borrow_mut();
+            if !terminals_vec.iter().any(|t| t.id() == pane_id) {
+                terminals_vec.push(terminal.clone());
+            }
+        }
 
-        // Also update global terminal hashmap
-        let window = borrow_clone(&imp.window);
-        window.register_terminal(pane_id, terminal);
+        if let Some(window) = try_borrow_clone(&imp.window) {
+            window.register_terminal(pane_id, terminal);
+        }
     }
 
     pub fn gtk_terminal_focus_changed(&self, term_id: u32) {
@@ -81,18 +105,16 @@ impl TmuxTopLevel {
 
         let old_term = imp.focused_terminal.replace(term_id);
         if old_term != term_id {
-            // Focused Terminal changed, we should notify Tmux of this
-            let window = borrow_clone(&imp.window);
-            window.gtk_terminal_focus_changed(term_id);
+            if let Some(window) = try_borrow_clone(&imp.window) {
+                window.gtk_terminal_focus_changed(term_id);
+            }
         }
     }
 
     pub fn select_terminal_event(&self, term_id: u32) {
-        // TODO: Maybe our implementation of focus tracking is better than Tmux?
         let imp = self.imp();
         imp.focused_terminal.replace(term_id);
 
-        // Grab focus on the correct Terminal
         for terminal in imp.terminals.borrow().iter() {
             if terminal.id() == term_id {
                 terminal.grab_focus();
@@ -106,42 +128,27 @@ impl TmuxTopLevel {
         if let Some(terminal) = terminals.first() {
             let allocation = self.allocation();
             let (char_width, char_height) = terminal.get_char_width_height();
-            // VTE widget has a fixed padding of 1px on each side
-            let cols = (allocation.width() - 2) / char_width;
-            let rows = (allocation.height() - 2) / char_height;
-            debug!(
-                "Cols: {} | total width {} char width {}",
-                cols,
-                allocation.width(),
-                char_width
-            );
-            debug!(
-                "Rows: {} | total width {} char height {}",
-                rows,
-                allocation.height(),
-                char_height
-            );
+            let cols = ((allocation.width() - 2) / char_width.max(1)).max(2);
+            let rows = ((allocation.height() - 2) / char_height.max(1)).max(2);
             return (cols, rows);
         }
-
         (0, 0)
     }
 
     pub fn layout_alloc_changed(&self) {
-        let window = borrow_clone(&self.imp().window);
-        window.resync_tmux_size();
+        if let Some(window) = try_borrow_clone(&self.imp().window) {
+            window.resync_tmux_size();
+        }
     }
 
     pub fn adjust_separator_positions(&self, x_diff: f64, y_diff: f64) {
-        if x_diff == 1f64 && y_diff == 1f64 {
+        if (x_diff - 1.0).abs() < f64::EPSILON && (y_diff - 1.0).abs() < f64::EPSILON {
             return;
         }
-
         debug!(
-            "Temporarily adjusting Separator positions (x: {}, y: {})",
+            "Adjusting separator positions (x: {}, y: {})",
             x_diff, y_diff
         );
-
         if let Some(child) = self.child() {
             if let Ok(container) = child.downcast::<TmuxContainer>() {
                 container.recursive_separator_adjust(x_diff, y_diff);
@@ -151,43 +158,44 @@ impl TmuxTopLevel {
 
     pub fn focus_current_terminal(&self) {
         let imp = self.imp();
-
-        // TODO: Fix this, Tmux currently does not report active Pane
-        // Ensure the correct Pane is focused
         let focused_terminal = imp.focused_terminal.get();
         let registered_terminals = imp.terminals.borrow();
         for terminal in registered_terminals.iter() {
             if terminal.id() == focused_terminal {
                 terminal.grab_focus();
-                break;
+                return;
             }
+        }
+        if let Some(first) = registered_terminals.first() {
+            first.grab_focus();
         }
     }
 
     pub fn open_rename_modal(&self) {
         let imp = self.imp();
-        let window = borrow_clone(&imp.window);
+        let Some(window) = try_borrow_clone(&imp.window) else {
+            return;
+        };
         let tab_id = imp.tab_id.get();
+        let current = self.tab_title();
 
-        let callback = glib::closure_local!(
-            #[weak]
-            window,
-            move |new_name: &str| {
-                window.rename_tmux_tab(tab_id, new_name);
-            }
+        spawn_rename_modal(
+            window.upcast_ref(),
+            &current,
+            glib::clone!(
+                #[weak]
+                window,
+                move |new_name| {
+                    window.rename_tmux_tab(tab_id, &new_name);
+                }
+            ),
         );
-
-        // We need the "parent" Window for modal
-        let parent = borrow_clone(&imp.window);
-        spawn_rename_modal(parent.upcast_ref(), "", callback);
     }
 
     pub fn tab_renamed(&self, new_name: &str) {
-        let imp = self.imp();
-        let tab_view = borrow_clone(&imp.tab_view);
-
-        // TODO: Just store the Page directly instead of tab_view
-        let page = tab_view.page(self);
-        page.set_title(new_name);
+        if let Some(tab_view) = try_borrow_clone(&self.imp().tab_view) {
+            let page = tab_view.page(self);
+            page.set_title(new_name);
+        }
     }
 }

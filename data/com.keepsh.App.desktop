@@ -1,0 +1,11 @@
+[Desktop Entry]
+Name=Keepsh
+Comment=Persistent Linux SSH and tmux terminal workspace for VPS servers
+TryExec=keepsh
+Exec=keepsh
+Icon=com.keepsh.App
+Type=Application
+Categories=GNOME;GTK;System;TerminalEmulator;Network;
+StartupNotify=true
+StartupWMClass=com.keepsh.App
+Keywords=keepsh;vps;ssh;terminal;remote;server;tmux;persistent;

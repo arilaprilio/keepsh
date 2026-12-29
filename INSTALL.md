@@ -1,36 +1,55 @@
-# Dev dependencies
+# Installing Keepsh
+
+## Build Dependencies
+
+### Ubuntu / Debian
+
 ```shell
-# Ubuntu/Debian
-sudo apt install libgtk-4-dev build-essential
-sudo apt install libvte-2.91-gtk4-dev
-sudo apt install libadwaita-1-dev
-# Fedora
-sudo yum install gtk4-devel
-sudo yum install libadwaita-devel
-sudo yum install vte291-gtk4-devel
+sudo apt install build-essential pkg-config \
+  libgtk-4-dev libadwaita-1-dev libvte-2.91-gtk4-dev \
+  libssl-dev libssh2-1-dev libsecret-1-dev
 ```
 
-# Compilation
+### Fedora
+
 ```shell
-cargo run --release
+sudo dnf install gcc pkgconf-pkg-config \
+  gtk4-devel libadwaita-devel vte291-gtk4-devel \
+  openssl-devel libssh2-devel libsecret-devel
 ```
 
-# Build release packages
+### Arch Linux
+
 ```shell
-# Generate .deb using https://github.com/kornelski/cargo-deb
-cargo deb
-# Generate .rpm using https://github.com/cat-in-136/cargo-generate-rpm
+sudo pacman -S --needed base-devel pkgconf \
+  gtk4 libadwaita vte4 openssl libssh2 libsecret
+```
+
+## Compile and Run
+
+```shell
 cargo build --release
-strip -s target/release/ivyterm
+./target/release/keepsh
+```
+
+## Build Distribution Packages
+
+```shell
+# Debian .deb package (requires cargo-deb)
+cargo deb
+
+# RPM package (requires cargo-generate-rpm)
+cargo build --release
+strip -s target/release/keepsh
 cargo generate-rpm
 ```
 
-# Build flatpak
+## Build Flatpak
+
 ```shell
-# Generated cargo sources for flatpak-builder using 'flatpak-cargo-generator'
-python3 ./packaging/flatpak/flatpak-cargo-generator.py ./Cargo.lock -o ./packaging/flatpak/cargo-sources.json
-# Install required flatpak SDK and extensions
-flatpak install --user org.gnome.Sdk//47 org.gnome.Platform//47  org.freedesktop.Sdk.Extension.rust-stable//24.08 org.freedesktop.Sdk.Extension.llvm18//24.08
-# Build and install ivyTerm flatpak
-flatpak-builder --install repo packaging/flatpak/com.tomiyou.ivyTerm.json --user -y
+flatpak install --user org.gnome.Sdk//47 org.gnome.Platform//47 \
+  org.freedesktop.Sdk.Extension.rust-stable//24.08 \
+  org.freedesktop.Sdk.Extension.llvm18//24.08
+
+flatpak-builder --install repo packaging/flatpak/com.keepsh.App.json --user -y
 ```

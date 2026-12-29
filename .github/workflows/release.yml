@@ -1,0 +1,107 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build-linux-x86_64:
+    name: Build & Package Linux x86_64
+    runs-on: ubuntu-24.04
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Linux GTK4/Libadwaita/VTE4 build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential \
+            pkg-config \
+            libgtk-4-dev \
+            libadwaita-1-dev \
+            libvte-2.91-gtk4-dev \
+            libssl-dev \
+            libssh2-1-dev \
+            libsecret-1-dev \
+            tmux \
+            appstream
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Install packaging tools (cargo-deb & cargo-generate-rpm)
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-binstall
+
+      - name: Install cargo-deb and cargo-generate-rpm
+        run: cargo binstall --no-confirm cargo-deb cargo-generate-rpm
+
+      - name: Verify tests before releasing
+        run: |
+          cargo fmt --check
+          cargo clippy --locked --all-targets -- -D warnings
+          cargo test --locked
+          appstreamcli validate --no-net data/com.keepsh.App.metainfo.xml
+
+      - name: Build release binary
+        run: cargo build --release --locked
+
+      - name: Strip binary and assemble release packages
+        shell: bash
+        run: |
+          set -euo pipefail
+          TAG="${GITHUB_REF_NAME:-dev}"
+          mkdir -p dist
+
+          strip target/release/keepsh
+
+          # 1. Portable Linux tarball (binary + desktop entry + icon + docs)
+          STAGE="keepsh-${TAG}-linux-x86_64"
+          mkdir -p "${STAGE}"
+          cp target/release/keepsh "${STAGE}/"
+          cp data/com.keepsh.App.desktop "${STAGE}/"
+          cp data/com.keepsh.App.svg "${STAGE}/"
+          cp data/com.keepsh.App.metainfo.xml "${STAGE}/"
+          cp README.md LICENSE "${STAGE}/"
+          tar -czf "dist/${STAGE}.tar.gz" "${STAGE}"
+
+          # 2. Debian / Ubuntu .deb package
+          cargo deb --no-build --no-strip -o dist/
+
+          # 3. Fedora / RHEL .rpm package
+          cargo generate-rpm -o dist/
+
+          # 4. SHA-256 checksums for all artifacts
+          (cd dist && sha256sum * > SHA256SUMS.txt)
+          ls -lh dist/
+
+      - name: Upload workflow build artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: keepsh-linux-x86_64
+          path: dist/*
+
+      - name: Publish GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          draft: false
+          prerelease: ${{ contains(github.ref_name, '-') }}
+          files: dist/*

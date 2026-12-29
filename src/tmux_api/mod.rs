@@ -1,50 +1,59 @@
 use std::cell::{Cell, RefCell};
-use std::io::{self, ErrorKind, Read, Write};
+use std::io::{ErrorKind, Read, Write};
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::time::Duration;
 
 use async_channel::{Receiver, Sender};
 use enumflags2::{bitflags, BitFlags};
 use glib::JoinHandle;
 use gtk4::gio::spawn_blocking;
 use gtk4::Orientation;
-use log::debug;
-use receive::tmux_parse_data;
+use log::{debug, warn};
 use ssh2::{DisconnectCode, Session};
 use vmap::io::{Ring, SeqWrite};
 
 use crate::helpers::{IvyError, TmuxError};
 use crate::keyboard::Direction;
-use crate::ssh::{SSHData, SSH_TOKEN};
+use crate::profiles::TMUX_SOCKET_NAME;
+use crate::ssh::{posix_single_quote, validate_tmux_identifier, SSHData, SSH_TOKEN};
 use crate::tmux_widgets::IvyTmuxWindow;
 
-mod parse_layout;
-mod receive;
+pub mod parse_layout;
+pub mod receive;
 mod send;
 
+pub use send::build_new_remote_tab_command;
+
+use receive::tmux_parse_data;
+
 pub struct TmuxAPI {
+    pub(crate) session_name: String,
     ssh_session: Option<Session>,
-    stdin_stream: RefCell<Box<dyn Write>>,
-    command_queue: Sender<TmuxCommand>,
-    window_size: Cell<(i32, i32)>,
-    resize_future: Cell<bool>,
+    pub(crate) stdin_stream: RefCell<Box<dyn Write>>,
+    pub(crate) command_queue: Sender<TmuxCommand>,
+    pub(crate) window_size: Cell<(i32, i32)>,
+    pub(crate) resize_future: Cell<bool>,
     receive_future: JoinHandle<()>,
+    stop_flag: Arc<AtomicBool>,
 }
 
 impl Drop for TmuxAPI {
     fn drop(&mut self) {
-        // Stop main-thread future which receives Tmux events
+        self.stop_flag.store(true, Ordering::Relaxed);
         self.receive_future.abort();
-        // Disconnect SSH session if any
         if let Some(ssh_session) = &self.ssh_session {
             if let Err(err) =
-                ssh_session.disconnect(Some(DisconnectCode::ByApplication), "Tmux closed", None)
+                ssh_session.disconnect(Some(DisconnectCode::ByApplication), "Keepsh detached", None)
             {
-                eprintln!("Error disconnecting from SSH session: {}", err);
+                debug!("SSH disconnect during drop: {}", err);
             }
         }
     }
 }
 
+#[derive(Debug)]
 pub struct LayoutSync {
     pub tab_id: u32,
     pub layout: Vec<TmuxPane>,
@@ -57,7 +66,9 @@ pub struct LayoutSync {
 #[derive(Debug)]
 pub enum TmuxCommand {
     Init,
+    Ignored,
     InitialLayout,
+    SyncWindows,
     Keypress,
     TabNew,
     TabClose,
@@ -74,12 +85,17 @@ pub enum TmuxCommand {
     InitialOutput(u32),
     ClipboardPaste,
     ClearScrollback(u32),
+    Detach,
+    KillSession,
 }
 
+#[derive(Debug)]
 pub enum TmuxEvent {
     ScrollOutput(u32, usize),
     InitialLayout(LayoutSync),
     InitialLayoutFinished,
+    SyncWindow(LayoutSync),
+    SyncWindowsFinished,
     InitialOutputFinished(u32),
     LayoutChanged(LayoutSync),
     Output(u32, Vec<u8>, bool),
@@ -87,10 +103,12 @@ pub enum TmuxEvent {
     PaneFocusChanged(u32, u32),
     TabFocusChanged(u32),
     TabNew(LayoutSync),
+    WindowAdded(u32),
     TabClosed(u32),
     TabRenamed(u32, String),
     SessionChanged(u32, String),
-    Exit,
+    Exit(String),
+    Disconnected(String),
     ScrollbackCleared(u32),
 }
 
@@ -113,23 +131,22 @@ pub struct Rectangle {
 #[derive(Debug)]
 pub enum TmuxPane {
     Terminal(u32, Rectangle),
-    /// Has tuple (is_vertical, bounds)
     Container(Orientation, Rectangle),
     Return,
 }
 
-struct TmuxParserState {
-    ssh_target: Option<String>,
-    event_channel: Sender<TmuxEvent>,
-    command_queue: Receiver<TmuxCommand>,
-    current_command: Option<TmuxCommand>,
-    is_error: bool,
-    result_line: usize,
-    empty_line_count: usize,
+pub struct TmuxParserState {
+    pub(crate) ssh_target: Option<String>,
+    pub(crate) event_channel: Sender<TmuxEvent>,
+    pub(crate) command_queue: Receiver<TmuxCommand>,
+    pub(crate) current_command: Option<TmuxCommand>,
+    pub(crate) is_error: bool,
+    pub(crate) result_line: usize,
+    pub(crate) empty_line_count: usize,
 }
 
 impl TmuxParserState {
-    fn new(
+    pub fn new(
         tmux_event_sender: Sender<TmuxEvent>,
         cmd_queue_receiver: Receiver<TmuxCommand>,
         ssh_target: Option<String>,
@@ -146,53 +163,85 @@ impl TmuxParserState {
     }
 }
 
+/// Builds the remote POSIX shell command that attaches or creates an isolated tmux control-mode session.
+pub fn build_remote_tmux_attach_command(
+    socket_name: &str,
+    session_name: &str,
+    startup_directory: Option<&str>,
+) -> Result<String, IvyError> {
+    validate_tmux_identifier(socket_name).map_err(IvyError::TmuxSpawnFailed)?;
+    validate_tmux_identifier(session_name).map_err(IvyError::TmuxSpawnFailed)?;
+
+    let mut cmd = format!(
+        "tmux -L {} -2 -C new-session -A -s {}",
+        posix_single_quote(socket_name),
+        posix_single_quote(session_name)
+    );
+
+    if let Some(dir) = startup_directory.map(str::trim).filter(|s| !s.is_empty()) {
+        if dir.chars().any(|c| c == '\0' || c == '\n' || c == '\r') {
+            return Err(IvyError::TmuxSpawnFailed(
+                "startup directory contains invalid control characters".into(),
+            ));
+        }
+        cmd.push_str(" -c ");
+        cmd.push_str(&posix_single_quote(dir));
+    }
+
+    Ok(cmd)
+}
+
 impl TmuxAPI {
-    pub fn new(
+    pub fn new_remote(
         session_name: &str,
-        ssh_session: Option<SSHData>,
+        startup_directory: Option<&str>,
+        ssh_data: SSHData,
         window: &IvyTmuxWindow,
     ) -> Result<TmuxAPI, IvyError> {
-        // Create async channels
-        let (tmux_event_sender, tmux_event_receiver): (Sender<TmuxEvent>, Receiver<TmuxEvent>) =
-            async_channel::unbounded();
+        let (tmux_event_sender, tmux_event_receiver) = async_channel::unbounded();
+        let (cmd_queue_sender, cmd_queue_receiver) = async_channel::unbounded();
+        let stop_flag = Arc::new(AtomicBool::new(false));
 
-        // Command queue
-        let (cmd_queue_sender, cmd_queue_receiver): (Sender<TmuxCommand>, Receiver<TmuxCommand>) =
-            async_channel::unbounded();
-        // Parse attach output
-        cmd_queue_sender.send_blocking(TmuxCommand::Init).unwrap();
+        // tmux control mode emits an initial %begin/%end pair on attach.
+        let _ = cmd_queue_sender.send_blocking(TmuxCommand::Init);
 
-        // Spawn TMUX subprocess
-        let spawn = if let Some(tuple) = ssh_session {
-            new_with_ssh(session_name, tuple, tmux_event_sender, cmd_queue_receiver)
-        } else {
-            new_without_ssh(session_name, tmux_event_sender, cmd_queue_receiver)
-                .map(|ok| (ok, None))
-        };
-        let (writer, ssh_session) = spawn?;
+        let (writer, ssh_session) = spawn_remote_tmux(
+            TMUX_SOCKET_NAME,
+            session_name,
+            startup_directory,
+            ssh_data,
+            tmux_event_sender,
+            cmd_queue_receiver,
+            stop_flag.clone(),
+        )?;
 
-        // Receive events from the channel on main thread
         let receive_future = glib::spawn_future_local(glib::clone!(
             #[weak]
             window,
             async move {
                 while let Ok(event) = tmux_event_receiver.recv().await {
-                    window.tmux_event_callback(event)
+                    window.tmux_event_callback(event);
                 }
             }
         ));
 
-        // Handle Tmux STDIN
-        let tmux = TmuxAPI {
-            ssh_session,
+        Ok(TmuxAPI {
+            session_name: session_name.to_string(),
+            ssh_session: Some(ssh_session),
             stdin_stream: RefCell::new(writer),
             command_queue: cmd_queue_sender,
             window_size: Cell::new((0, 0)),
             resize_future: Cell::new(false),
             receive_future,
-        };
+            stop_flag,
+        })
+    }
 
-        Ok(tmux)
+    /// Graceful detach for Save & Exit: tells remote tmux to detach this control client
+    /// so all windows, panes, and processes continue running on the VPS.
+    pub fn graceful_detach(&self) {
+        self.stop_flag.store(true, Ordering::Relaxed);
+        let _ = self.detach_client();
     }
 }
 
@@ -201,35 +250,40 @@ fn read_into_ringbuffer<T: Read>(
     stream: &mut T,
     ring_buffer: &mut Ring,
 ) -> Result<usize, std::io::Error> {
-    // Construct '&mut [u8]' from '*mut u8'
     let len = ring_buffer.write_len();
     let write_buffer = ring_buffer.as_write_slice(len);
 
-    // Read into byte array
-    stream.read(write_buffer).map(|bytes_read| {
+    stream.read(write_buffer).inspect(|&bytes_read| {
         if bytes_read > 0 {
-            // Move the ringbuffer write position
             ring_buffer.feed(bytes_read);
         }
-
-        bytes_read
     })
 }
 
-fn new_with_ssh(
-    tmux_name: &str,
+fn spawn_remote_tmux(
+    socket_name: &str,
+    session_name: &str,
+    startup_directory: Option<&str>,
     ssh_data: SSHData,
     tmux_event_sender: Sender<TmuxEvent>,
     cmd_queue_receiver: Receiver<TmuxCommand>,
-) -> Result<(Box<dyn Write>, Option<Session>), IvyError> {
-    let SSHData(ssh_target, session, mut poll, mut events) = ssh_data;
+    stop_flag: Arc<AtomicBool>,
+) -> Result<(Box<dyn Write>, Session), IvyError> {
+    let SSHData {
+        target_label,
+        session,
+        mut poll,
+        mut events,
+    } = ssh_data;
 
-    let command = format!("tmux -2 -C new-session -A -s {}", tmux_name);
-    let mut channel = session.channel_session().unwrap();
-    channel.exec(&command).map_err(|err| {
-        eprintln!("channel.exec() failed with: {}", err);
-        IvyError::TmuxSpawnFailed
-    })?;
+    let command = build_remote_tmux_attach_command(socket_name, session_name, startup_directory)?;
+    let mut channel = session
+        .channel_session()
+        .map_err(|err| IvyError::TmuxSpawnFailed(err.to_string()))?;
+    channel
+        .exec(&command)
+        .map_err(|err| IvyError::TmuxSpawnFailed(err.to_string()))?;
+
     session.set_blocking(false);
 
     let ssh_stdin = channel.stream(0);
@@ -237,55 +291,56 @@ fn new_with_ssh(
     let mut ssh_stderr = channel.stderr();
 
     spawn_blocking(move || {
-        let mut state =
-            TmuxParserState::new(tmux_event_sender, cmd_queue_receiver, Some(ssh_target));
-        // Memory mapped ringbuffer appears contiguous to our program
-        let mut ring_buffer = Ring::new(16_000).unwrap();
-        let mut stderr_buffer = vec![0; 4096];
-        let stderr = io::stderr();
+        let mut state = TmuxParserState::new(
+            tmux_event_sender.clone(),
+            cmd_queue_receiver,
+            Some(target_label),
+        );
+        let mut ring_buffer = match Ring::new(65_536) {
+            Ok(r) => r,
+            Err(err) => {
+                let _ = tmux_event_sender.send_blocking(TmuxEvent::Disconnected(format!(
+                    "Failed to allocate terminal buffer: {}",
+                    err
+                )));
+                return;
+            }
+        };
+        let mut stderr_buffer = vec![0u8; 4096];
 
-        // Closure which will handle events
-        let mut handle_event = move || {
-            // Read from SSH stdout into the ringbuffer
+        let mut handle_event = || -> Result<(), TmuxError> {
             loop {
                 match read_into_ringbuffer(&mut ssh_stdout, &mut ring_buffer) {
-                    Ok(bytes_read) => {
-                        if bytes_read < 1 {
-                            continue;
-                        }
-
+                    Ok(0) => {
+                        return Err(TmuxError::SshClosed);
+                    }
+                    Ok(_) => {
                         let read_again = ring_buffer.is_full();
-
-                        // Consume the read bytes
                         tmux_parse_data(&mut state, &mut ring_buffer)?;
-
-                        if read_again == false {
+                        if !read_again {
                             break;
                         }
                     }
-                    Err(e) => match e.kind() {
-                        ErrorKind::WouldBlock => break,
-                        _ => {
-                            debug!("Error reading Tmux stdout: {}, {:?}", e, e.kind());
-                            return Err(TmuxError::SshClosed);
-                        }
-                    },
+                    Err(e) if e.kind() == ErrorKind::WouldBlock => break,
+                    Err(e) => {
+                        debug!("Error reading tmux stdout: {}", e);
+                        return Err(TmuxError::SshClosed);
+                    }
                 }
             }
 
-            // SSH stderr
             match ssh_stderr.read(&mut stderr_buffer) {
-                Ok(bytes_read) => {
-                    let data = stderr_buffer[..bytes_read].to_vec();
-                    let s = String::from_utf8(data).unwrap();
-                    let mut stderr = stderr.lock();
-                    stderr.write(s.as_bytes()).unwrap();
+                Ok(n) if n > 0 => {
+                    warn!(
+                        "Remote tmux stderr: {}",
+                        String::from_utf8_lossy(&stderr_buffer[..n]).trim()
+                    );
                 }
+                Ok(_) => {}
+                Err(e) if e.kind() == ErrorKind::WouldBlock => {}
                 Err(e) => {
-                    if e.kind() != std::io::ErrorKind::WouldBlock {
-                        debug!("Stderr: {}", e);
-                        return Err(TmuxError::SshClosed);
-                    }
+                    debug!("Remote tmux stderr read error: {}", e);
+                    return Err(TmuxError::SshClosed);
                 }
             }
 
@@ -293,39 +348,75 @@ fn new_with_ssh(
         };
 
         loop {
-            if let Err(_) = poll.poll(&mut events, None) {
+            if stop_flag.load(Ordering::Relaxed) {
+                return;
+            }
+
+            if let Err(err) = poll.poll(&mut events, Some(Duration::from_millis(250))) {
+                if !stop_flag.load(Ordering::Relaxed) {
+                    let _ = tmux_event_sender
+                        .send_blocking(TmuxEvent::Disconnected(format!("SSH poll error: {}", err)));
+                }
                 return;
             }
 
             for event in events.iter() {
-                match event.token() {
-                    SSH_TOKEN => {
-                        if event.is_readable() {
-                            if let Err(_) = handle_event() {
-                                return;
-                            }
+                if event.token() == SSH_TOKEN && event.is_readable() {
+                    if let Err(err) = handle_event() {
+                        if !stop_flag.load(Ordering::Relaxed)
+                            && !matches!(err, TmuxError::ExitEventReceived)
+                        {
+                            let _ = tmux_event_sender
+                                .send_blocking(TmuxEvent::Disconnected(err.to_string()));
                         }
+                        return;
                     }
-                    _ => unreachable!(),
                 }
 
                 if event.is_error() || event.is_read_closed() || event.is_write_closed() {
+                    if !stop_flag.load(Ordering::Relaxed) {
+                        let _ = tmux_event_sender.send_blocking(TmuxEvent::Disconnected(
+                            "SSH connection closed by remote host".into(),
+                        ));
+                    }
                     return;
                 }
             }
         }
     });
 
-    return Ok((Box::new(ssh_stdin), Some(session)));
+    Ok((Box::new(ssh_stdin), session))
 }
 
-fn new_without_ssh(
+#[doc(hidden)]
+pub type TestLocalTmuxHandle = (
+    Box<dyn Write + Send>,
+    Receiver<TmuxEvent>,
+    Sender<TmuxCommand>,
+);
+
+/// Spawns a local tmux control-mode subprocess on a specified isolated socket.
+/// Used exclusively by automated integration tests to verify tmux control-mode behavior.
+#[doc(hidden)]
+pub fn spawn_test_local_tmux(
+    socket_name: &str,
     session_name: &str,
-    tmux_event_sender: Sender<TmuxEvent>,
-    cmd_queue_receiver: Receiver<TmuxCommand>,
-) -> Result<Box<dyn Write>, IvyError> {
-    println!("Attaching to Tmux session {}", session_name);
-    let mut process = Command::new("tmux")
+    tmux_tmpdir: Option<&std::path::Path>,
+) -> Result<TestLocalTmuxHandle, IvyError> {
+    validate_tmux_identifier(socket_name).map_err(IvyError::TmuxSpawnFailed)?;
+    validate_tmux_identifier(session_name).map_err(IvyError::TmuxSpawnFailed)?;
+
+    let (ev_tx, ev_rx) = async_channel::unbounded();
+    let (cmd_tx, cmd_rx) = async_channel::unbounded();
+    let _ = cmd_tx.send_blocking(TmuxCommand::Init);
+
+    let mut command = Command::new("tmux");
+    if let Some(dir) = tmux_tmpdir {
+        command.env("TMUX_TMPDIR", dir);
+    }
+    let mut process = command
+        .arg("-L")
+        .arg(socket_name)
         .arg("-2")
         .arg("-C")
         .arg("new-session")
@@ -336,31 +427,61 @@ fn new_without_ssh(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
-        .unwrap();
+        .map_err(|e| IvyError::TmuxSpawnFailed(e.to_string()))?;
 
-    // Read from Tmux STDOUT and send events to the channel on a separate thread
-    let mut stdout_stream = process.stdout.take().expect("Failed to open stdout");
-    spawn_blocking(move || {
-        let mut ring_buffer = Ring::new(16_000).unwrap();
-        let mut state = TmuxParserState::new(tmux_event_sender, cmd_queue_receiver, None);
+    let mut stdout_stream = process
+        .stdout
+        .take()
+        .ok_or_else(|| IvyError::TmuxSpawnFailed("missing stdout".into()))?;
+    let stdin_stream = process
+        .stdin
+        .take()
+        .ok_or_else(|| IvyError::TmuxSpawnFailed("missing stdin".into()))?;
 
+    std::thread::spawn(move || {
+        let mut ring = Ring::new(65_536).expect("ring buffer allocation");
+        let mut state = TmuxParserState::new(ev_tx.clone(), cmd_rx, None);
         loop {
-            match read_into_ringbuffer(&mut stdout_stream, &mut ring_buffer) {
-                Ok(bytes_read) => {
-                    if bytes_read < 1 {
-                        continue;
-                    }
-
-                    // Consume the read bytes
-                    if let Err(_) = tmux_parse_data(&mut state, &mut ring_buffer) {
-                        return;
+            match read_into_ringbuffer(&mut stdout_stream, &mut ring) {
+                Ok(0) => {
+                    let _ = ev_tx.send_blocking(TmuxEvent::Disconnected("EOF".into()));
+                    break;
+                }
+                Ok(_) => {
+                    if tmux_parse_data(&mut state, &mut ring).is_err() {
+                        break;
                     }
                 }
                 Err(_) => break,
             }
         }
+        let _ = process.wait();
     });
 
-    let stdin_stream = process.stdin.take().expect("Failed to open stdin");
-    return Ok(Box::new(stdin_stream));
+    Ok((Box::new(stdin_stream), ev_rx, cmd_tx))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn remote_tmux_command_isolates_socket_and_escapes_args() {
+        let cmd = build_remote_tmux_attach_command(
+            "keepsh",
+            "keepsh_1234567890ab",
+            Some("/srv/my app's dir"),
+        )
+        .unwrap();
+        assert_eq!(
+            cmd,
+            "tmux -L 'keepsh' -2 -C new-session -A -s 'keepsh_1234567890ab' -c '/srv/my app'\\''s dir'"
+        );
+    }
+
+    #[test]
+    fn remote_tmux_command_rejects_injection_in_session_name() {
+        assert!(build_remote_tmux_attach_command("keepsh", "bad;whoami", None).is_err());
+        assert!(build_remote_tmux_attach_command("bad socket", "ok_name", None).is_err());
+    }
 }

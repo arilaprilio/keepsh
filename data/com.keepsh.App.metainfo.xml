@@ -1,0 +1,38 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<component type="desktop-application">
+  <id>com.keepsh.App</id>
+  <metadata_license>CC0-1.0</metadata_license>
+  <project_license>GPL-3.0-or-later</project_license>
+  <name>Keepsh</name>
+  <summary>Persistent SSH and tmux terminal workspaces for Linux VPS servers</summary>
+  <description>
+    <p>
+      Keepsh is a native Linux desktop terminal forked from ivyTerm and
+      built with Rust, GTK4, Libadwaita, VTE4, SSH, and tmux control mode.
+    </p>
+    <p>
+      Each saved VPS opens in its own dedicated native terminal window with
+      unlimited persistent remote tabs and split panes. Closing the window
+      detaches cleanly so running shells, editors, builds, and monitors stay
+      alive on the server and restore automatically when you reconnect.
+    </p>
+  </description>
+  <url type="homepage">https://github.com/arilaprilio/keepsh</url>
+  <url type="bugtracker">https://github.com/arilaprilio/keepsh/issues</url>
+  <content_rating type="oars-1.1" />
+  <releases>
+    <release version="0.1.0" date="2026-12-29">
+      <description>
+        <p>Initial release of Keepsh forked from ivyTerm with VPS Manager, isolated remote tmux workspaces, host key verification, Secret Service and encrypted vault credential storage, and automatic reconnection.</p>
+      </description>
+    </release>
+  </releases>
+  <kudos>
+    <kudo>ModernToolkit</kudo>
+    <kudo>HiDpiIcon</kudo>
+  </kudos>
+  <developer id="com.keepsh">
+    <name>Keepsh Contributors (forked from ivyTerm by Tomaž Hribernik)</name>
+  </developer>
+  <launchable type="desktop-id">com.keepsh.App.desktop</launchable>
+</component>

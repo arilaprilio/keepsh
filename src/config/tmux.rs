@@ -3,7 +3,7 @@ use serde::{Deserialize, Serialize};
 
 use super::IvyColor;
 
-#[derive(Deserialize, Serialize, Clone)]
+#[derive(Deserialize, Serialize, Clone, Debug)]
 pub struct TmuxConfig {
     #[serde(default = "default_window_color")]
     pub window_color: IvyColor,
@@ -18,6 +18,5 @@ impl Default for TmuxConfig {
 }
 
 pub fn default_window_color() -> IvyColor {
-    let rgba = RGBA::parse("#420a42").unwrap();
-    IvyColor(rgba)
+    IvyColor::parse_or("#1E1E1E", RGBA::BLACK)
 }

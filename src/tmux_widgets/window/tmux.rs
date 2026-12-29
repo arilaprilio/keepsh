@@ -9,8 +9,7 @@ use libadwaita::{glib, prelude::*};
 use log::debug;
 
 use crate::{
-    close_on_error,
-    helpers::borrow_clone,
+    helpers::try_borrow_clone,
     keyboard::Direction,
     tmux_api::{LayoutFlags, LayoutSync, TmuxEvent},
     tmux_widgets::{
@@ -21,26 +20,15 @@ use crate::{
 
 use super::IvyTmuxWindow;
 
-const RESIZE_TIMEOUT: Duration = Duration::from_millis(5);
+const RESIZE_TIMEOUT: Duration = Duration::from_millis(10);
 
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, Copy, PartialEq, Eq, Default)]
 pub enum TmuxInitState {
+    #[default]
     SyncingLayout,
     SyncingSize,
     Done,
 }
-
-impl Default for TmuxInitState {
-    fn default() -> Self {
-        TmuxInitState::SyncingLayout
-    }
-}
-
-// Tmux session initialization:
-// 1. TmuxWindow constructor calls tmux.get_initial_layout()
-// 2. We receive initial layout, which is used to construct the hierarchy
-// 3. TopLevel layout.alloc_changed() triggers, which sends Tmux size sync event
-// 4. After we receive Tmux size sync conformation, we start getting initial output
 
 impl IvyTmuxWindow {
     pub fn get_char_size(&self) -> (i32, i32) {
@@ -49,43 +37,45 @@ impl IvyTmuxWindow {
 
     pub fn tmux_keypress(&self, pane_id: u32, keycode: u32, keyval: Key, state: ModifierType) {
         if let Some(tmux) = get_tmux_ref(self) {
-            close_on_error!(tmux.send_keypress(pane_id, keycode, keyval, state), self);
+            if let Err(err) = tmux.send_keypress(pane_id, keycode, keyval, state) {
+                self.handle_transport_error(&err.to_string());
+            }
         }
     }
 
     pub fn send_clipboard(&self, pane_id: u32, text: &str) {
+        let bracketed = self.effective_terminal_config().bracketed_paste;
         if let Some(tmux) = get_tmux_ref(self) {
-            close_on_error!(tmux.send_quoted_text(pane_id, text), self);
+            if let Err(err) = tmux.send_quoted_text(pane_id, text, bracketed) {
+                self.handle_transport_error(&err.to_string());
+            }
         }
     }
 
     fn tmux_sync_size(&self) {
         let imp = self.imp();
-        let tab_view = borrow_clone(&imp.tab_view);
-        let selected_page = tab_view.selected_page();
+        let Some(tab_view) = try_borrow_clone(&imp.tab_view) else {
+            return;
+        };
 
-        if let Some(selected_page) = selected_page {
-            let top_level: TmuxTopLevel = selected_page.child().downcast().unwrap();
-            debug!(
-                "Top Level width {} height {}",
-                top_level.width(),
-                top_level.height()
-            );
-            let (cols, rows) = top_level.get_cols_rows();
-
-            if let Some(tmux) = get_tmux_ref(self) {
-                // Tell Tmux resize future is no longer running
-                tmux.update_resize_future(false);
-                close_on_error!(tmux.change_size(cols, rows), self);
+        if let Some(selected_page) = tab_view.selected_page() {
+            if let Ok(top_level) = selected_page.child().downcast::<TmuxTopLevel>() {
+                let (cols, rows) = top_level.get_cols_rows();
+                if let Some(tmux) = get_tmux_ref(self) {
+                    tmux.update_resize_future(false);
+                    if cols > 0 && rows > 0 {
+                        if let Err(err) = tmux.change_size(cols, rows) {
+                            self.handle_transport_error(&err.to_string());
+                        }
+                    }
+                }
             }
         }
     }
 
     pub fn resync_tmux_size(&self) {
-        // First check if a future is already running
         if let Some(tmux) = get_tmux_ref(self) {
             if tmux.update_resize_future(true) {
-                // A future is already running, we can stop
                 return;
             }
 
@@ -105,41 +95,50 @@ impl IvyTmuxWindow {
         let flags = layout_sync.flags;
 
         let top_level = if let Some(top_level) = self.get_top_level(tab_id) {
-            debug!("Reusing top Level {}", top_level.tab_id());
+            debug!("Reusing tab {}", top_level.tab_id());
             top_level
         } else {
-            debug!("Creating new Tab (with new top_level)");
+            debug!("Creating tab {}", tab_id);
             self.new_tab(tab_id)
         };
 
-        // Sync Tab layout
         top_level.sync_tmux_layout(self, layout_sync);
 
-        // If the Tab is focused, we remember that here
         if flags.contains(LayoutFlags::HasFocus) {
             self.imp().focused_tab.replace(tab_id);
         }
     }
 
+    fn prune_missing_tabs(&self, keep_ids: &[u32]) {
+        let stale: Vec<TmuxTopLevel> = self
+            .imp()
+            .tabs
+            .borrow()
+            .iter()
+            .filter(|t| !keep_ids.contains(&t.tab_id()))
+            .cloned()
+            .collect();
+        for tab in stale {
+            self.close_tab_from_tmux(&tab);
+        }
+    }
+
     pub fn rename_tmux_tab(&self, tab_id: u32, name: &str) {
         if let Some(tmux) = get_tmux_ref(self) {
-            close_on_error!(tmux.rename_tab(tab_id, name.to_string()), self);
+            if let Err(err) = tmux.rename_tab(tab_id, name) {
+                self.handle_transport_error(&err.to_string());
+            }
         }
     }
 
     pub fn tmux_event_callback(&self, event: TmuxEvent) {
         let imp = self.imp();
-
-        // If Tmux API is finished, we are not doing anything
         if imp.tmux.borrow().is_none() {
             return;
         }
 
-        // This future runs on main thread of GTK application
-        // It receives Tmux events from separate thread and runs GTK functions
         match event {
             TmuxEvent::Output(pane_id, output, initial) => {
-                // Ignore Output events until initial output has been captured
                 let terminals = imp.terminals.borrow();
                 if let Some(pane) = terminals.get(pane_id) {
                     pane.feed_output(output, initial);
@@ -151,55 +150,116 @@ impl IvyTmuxWindow {
                 }
             }
             TmuxEvent::TabFocusChanged(tab_id) => {
-                debug!("TabFocusChanged {}", tab_id);
-
                 let old = imp.focused_tab.replace(tab_id);
                 if old != tab_id {
-                    let top_level = self.get_top_level(tab_id);
-
-                    if let Some(top_level) = top_level {
-                        let tab_view = borrow_clone(&imp.tab_view);
+                    if let (Some(top_level), Some(tab_view)) =
+                        (self.get_top_level(tab_id), try_borrow_clone(&imp.tab_view))
+                    {
                         let page = tab_view.page(&top_level);
                         tab_view.set_selected_page(&page);
                     }
                 }
             }
             TmuxEvent::TabNew(layout_sync) => {
-                debug!("\n---------- New tab ----------");
+                let tab_id = layout_sync.tab_id;
                 self.sync_tmux_layout(layout_sync);
+                if let (Some(top_level), Some(tab_view)) =
+                    (self.get_top_level(tab_id), try_borrow_clone(&imp.tab_view))
+                {
+                    let page = tab_view.page(&top_level);
+                    tab_view.set_selected_page(&page);
+                    top_level.focus_current_terminal();
+                }
+                self.persist_workspace_metadata(true);
+                if let Some(app) = self.app() {
+                    app.refresh_vps_manager();
+                }
+            }
+            TmuxEvent::WindowAdded(tab_id) => {
+                // External client or tmux command created a window; refresh authoritative window list.
+                if self.get_top_level(tab_id).is_none() {
+                    imp.seen_layout_tabs.borrow_mut().clear();
+                    if let Some(tmux) = get_tmux_ref(self) {
+                        let _ = tmux.sync_windows();
+                    }
+                }
             }
             TmuxEvent::TabClosed(tab_id) => {
                 if let Some(top_level) = self.get_top_level(tab_id) {
-                    self.close_tab(&top_level);
+                    self.close_tab_from_tmux(&top_level);
                 }
             }
             TmuxEvent::TabRenamed(tab_id, name) => {
-                let top_level = self.get_top_level(tab_id);
-                if let Some(top_level) = top_level {
+                if let Some(top_level) = self.get_top_level(tab_id) {
                     top_level.tab_renamed(&name);
                 }
+                self.persist_workspace_metadata(true);
             }
             TmuxEvent::InitialLayout(layout_sync) => {
-                // TODO: Fix Tmux not reporting which Terminal is selected in Initial Layout
-                // TODO: Block resize until Tmux layout is parsed (or maybe the other way around?)
-                // Also only get initial output when size + layout is OK
-                // We can calculate TopLevel size: TotalSize - HeaderBar?
-
-                debug!("\n---------- Initial layout ----------");
+                imp.seen_layout_tabs.borrow_mut().push(layout_sync.tab_id);
                 self.sync_tmux_layout(layout_sync);
             }
             TmuxEvent::InitialLayoutFinished => {
-                // We have initial layout, meaning we can now calculate cols&rows to sync the
-                // Tmux client size
-                let current_tab = imp.focused_tab.get();
-                let top_level = self.get_top_level(current_tab);
-                if let Some(top_level) = top_level {
-                    let tab_view = borrow_clone(&imp.tab_view);
+                let seen = imp.seen_layout_tabs.borrow().clone();
+                if !seen.is_empty() {
+                    self.prune_missing_tabs(&seen);
+                }
+
+                // Prefer tmux's focused tab, falling back to saved metadata if still valid.
+                let mut target_tab = imp.focused_tab.get();
+                if self.get_top_level(target_tab).is_none() {
+                    if let Some(app) = self.app() {
+                        if let Some(saved) = app
+                            .workspace_metadata(self.profile_id())
+                            .last_selected_tab_id
+                        {
+                            if self.get_top_level(saved).is_some() {
+                                target_tab = saved;
+                            }
+                        }
+                    }
+                }
+                if let (Some(top_level), Some(tab_view)) = (
+                    self.get_top_level(target_tab),
+                    try_borrow_clone(&imp.tab_view),
+                ) {
                     let page = tab_view.page(&top_level);
                     tab_view.set_selected_page(&page);
                 }
 
                 imp.init_layout_finished.replace(TmuxInitState::SyncingSize);
+                self.resync_tmux_size();
+
+                // Trigger initial output capture even if window size did not change (e.g. reconnect).
+                glib::spawn_future_local(glib::clone!(
+                    #[weak(rename_to = window)]
+                    self,
+                    async move {
+                        glib::timeout_future(Duration::from_millis(60)).await;
+                        if window.imp().init_layout_finished.get() == TmuxInitState::SyncingSize {
+                            window.begin_initial_output_capture();
+                        }
+                    }
+                ));
+
+                self.persist_workspace_metadata(true);
+                if let Some(app) = self.app() {
+                    app.refresh_vps_manager();
+                }
+            }
+            TmuxEvent::SyncWindow(layout_sync) => {
+                imp.seen_layout_tabs.borrow_mut().push(layout_sync.tab_id);
+                self.sync_tmux_layout(layout_sync);
+            }
+            TmuxEvent::SyncWindowsFinished => {
+                let seen = imp.seen_layout_tabs.borrow().clone();
+                if !seen.is_empty() {
+                    self.prune_missing_tabs(&seen);
+                }
+                self.persist_workspace_metadata(true);
+                if let Some(app) = self.app() {
+                    app.refresh_vps_manager();
+                }
             }
             TmuxEvent::InitialOutputFinished(pane_id) => {
                 let terminals = imp.terminals.borrow();
@@ -208,55 +268,56 @@ impl IvyTmuxWindow {
                 }
             }
             TmuxEvent::LayoutChanged(layout_sync) => {
-                debug!("\n---------- Layout changed ----------");
                 self.sync_tmux_layout(layout_sync);
+                self.persist_workspace_metadata(true);
             }
             TmuxEvent::SizeChanged => {
                 if imp.init_layout_finished.get() == TmuxInitState::SyncingSize {
-                    imp.init_layout_finished.replace(TmuxInitState::Done);
-
-                    if let Some(tmux) = get_tmux_ref(self) {
-                        // If initial output has not been captured yet, now is the time
-                        let terminals = imp.terminals.borrow();
-                        for sorted in terminals.iter() {
-                            if let Err(_) = tmux.get_initial_output(sorted.id) {
-                                drop(terminals);
-                                self.close();
-                                return;
-                            }
-                        }
-                    }
+                    self.begin_initial_output_capture();
                 }
             }
-            TmuxEvent::Exit => {
-                debug!("Received EXIT event, closing window!");
-                self.close();
+            TmuxEvent::Exit(reason) => {
+                debug!("tmux exited: {}", reason);
+                imp.tmux.take();
+                if imp.detaching.get() {
+                    return;
+                }
+                // If user exited the last shell in the session, tmux terminates the session cleanly.
+                self.persist_workspace_metadata(false);
+                self.set_connection_state(
+                    crate::ssh::ConnectionState::Disconnected,
+                    Some("Remote tmux session ended. Click Reconnect to start a new session."),
+                );
+            }
+            TmuxEvent::Disconnected(reason) => {
+                self.handle_transport_error(&reason);
             }
             TmuxEvent::ScrollOutput(pane_id, empty_lines) => {
-                let terminals = &imp.terminals;
-                if let Some(pane) = terminals.borrow().get(pane_id) {
+                if let Some(pane) = imp.terminals.borrow().get(pane_id) {
                     pane.scroll_view(empty_lines);
                 }
             }
             TmuxEvent::SessionChanged(id, name) => {
-                let new = (id, name.clone());
-                let old = imp.session.replace(Some((id, name)));
-
-                // If session changes (after it was already initialized), then
-                // something went wrong
-                if let Some(old) = old {
-                    if old != new {
-                        println!("Session {} changed underneath us, closing Window", old.1);
-                        self.close();
-                    }
-                }
-
-                println!("Session {} with name {} initialized", new.0, new.1);
+                imp.session.replace(Some((id, name)));
             }
             TmuxEvent::ScrollbackCleared(term_id) => {
-                let terminals = &imp.terminals;
-                if let Some(terminal) = terminals.borrow().get(term_id) {
+                if let Some(terminal) = imp.terminals.borrow().get(term_id) {
                     terminal.clear_scrollback();
+                }
+            }
+        }
+    }
+
+    fn begin_initial_output_capture(&self) {
+        let imp = self.imp();
+        imp.init_layout_finished.replace(TmuxInitState::Done);
+
+        if let Some(tmux) = get_tmux_ref(self) {
+            let pane_ids: Vec<u32> = imp.terminals.borrow().iter().map(|s| s.id).collect();
+            for id in pane_ids {
+                if let Err(err) = tmux.get_initial_output(id) {
+                    self.handle_transport_error(&err.to_string());
+                    return;
                 }
             }
         }
@@ -274,23 +335,28 @@ impl IvyTmuxWindow {
             (true, _) => Direction::Left,
             (false, _) => Direction::Right,
         };
-        let amount = amount.abs() as u32;
+        let amount = amount.unsigned_abs();
 
         if let Some(tmux) = get_tmux_ref(self) {
-            // We need to find widget to the top/left of our separator
-            let mut widget = separator.next_sibling().unwrap();
+            let Some(mut widget) = separator.next_sibling() else {
+                return;
+            };
             loop {
-                // Check if our sibling is a Terminal
                 match widget.downcast::<TmuxTerminal>() {
                     Ok(terminal) => {
                         let id = terminal.id();
-                        close_on_error!(tmux.resize_pane(id, direction, amount), self);
+                        if let Err(err) = tmux.resize_pane(id, direction, amount) {
+                            self.handle_transport_error(&err.to_string());
+                        }
                         return;
                     }
                     Err(container) => {
-                        widget = container.first_child().unwrap();
+                        let Some(first) = container.first_child() else {
+                            return;
+                        };
+                        widget = first;
                     }
-                };
+                }
             }
         }
     }

@@ -1,10 +1,7 @@
-use std::{
-    io::{self, BufRead, Write},
-    str::from_utf8,
-};
+use std::{io::BufRead, str::from_utf8};
 
 use async_channel::Sender;
-use log::debug;
+use log::{debug, warn};
 use vmap::io::Ring;
 
 use crate::{
@@ -12,7 +9,10 @@ use crate::{
     tmux_api::TmuxEvent,
 };
 
-use super::{parse_layout::parse_tmux_layout, TmuxCommand, TmuxParserState};
+use super::{
+    parse_layout::{parse_tmux_layout, read_first_u32 as parse_u32_opt},
+    TmuxCommand, TmuxParserState,
+};
 
 pub fn tmux_parse_data(
     state: &mut TmuxParserState,
@@ -21,23 +21,25 @@ pub fn tmux_parse_data(
     let mut consumed_bytes = 0;
     let buffer = ring_buffer.as_ref();
 
-    for (i, b) in buffer.iter().enumerate() {
-        if *b == b'\n' {
-            let buffer = &buffer[consumed_bytes..i];
-            consumed_bytes += tmux_parse_line(state, buffer)? + 1; // +1 to account for \n
+    for (i, &b) in buffer.iter().enumerate() {
+        if b == b'\n' {
+            let mut line = &buffer[consumed_bytes..i];
+            if line.ends_with(b"\r") {
+                line = &line[..line.len() - 1];
+            }
+            tmux_parse_line(state, line)?;
+            consumed_bytes = i + 1;
         }
     }
 
-    // Move the ringbuffer read position
     ring_buffer.consume(consumed_bytes);
-
     Ok(())
 }
 
-/// Parses Tmux output and replaces octal escapes sequences with correct binary
-/// characters
+/// Decodes tmux octal escapes (`\ooo`) in `%output` and `capture-pane -eC` lines
+/// without panicking on malformed or partial escape sequences.
 #[inline]
-fn parse_escaped_output(input: &[u8], prepend_linebreak: bool, empty_lines: usize) -> Vec<u8> {
+pub fn parse_escaped_output(input: &[u8], prepend_linebreak: bool, empty_lines: usize) -> Vec<u8> {
     let input_len = input.len();
     let mut output = Vec::with_capacity(input_len + (empty_lines * 2) + 3);
 
@@ -53,36 +55,30 @@ fn parse_escaped_output(input: &[u8], prepend_linebreak: bool, empty_lines: usiz
 
     let mut i = 0;
     while i < input_len {
-        let char = input[i];
-        if char == b'\\' {
-            // First \ is an escape, meaning there is 100% another char after it
-            if input[i + 1] == b'\\' {
-                // First \ is followed by another \
+        let ch = input[i];
+        if ch == b'\\' {
+            if i + 1 < input_len && input[i + 1] == b'\\' {
                 output.push(b'\\');
                 i += 2;
                 continue;
             }
-
-            // Maybe an escape sequence?
-            if i + 3 >= input_len {
-                panic!("Found escape character but string too short");
+            if i + 3 < input_len
+                && is_octal_digit(input[i + 1])
+                && is_octal_digit(input[i + 2])
+                && is_octal_digit(input[i + 3])
+            {
+                let oct = ((input[i + 1] - b'0') as u16) * 64
+                    + ((input[i + 2] - b'0') as u16) * 8
+                    + ((input[i + 3] - b'0') as u16);
+                output.push((oct & 0xff) as u8);
+                i += 4;
+                continue;
             }
-
-            // This is an escape sequence
-            // TODO: This crashes when output is:
-            // tomc:~/dev/ivyterm/target/release (master) $ danes je pa tako M-\M-\
-            let mut ascii = 0;
-            for j in i + 1..i + 4 {
-                let num = input[j] - 48;
-                ascii *= 8;
-                ascii += num;
-            }
-            output.push(ascii);
-
-            // We also read 3 extra characters after \
-            i += 4;
+            // Fall back to literal backslash on unexpected sequence instead of panicking.
+            output.push(b'\\');
+            i += 1;
         } else {
-            output.push(char);
+            output.push(ch);
             i += 1;
         }
     }
@@ -91,15 +87,8 @@ fn parse_escaped_output(input: &[u8], prepend_linebreak: bool, empty_lines: usiz
 }
 
 #[inline]
-fn buffer_starts_with(buffer: &[u8], prefix: &str) -> bool {
-    if prefix.len() > buffer.len() {
-        return false;
-    }
-
-    let buffer = &buffer[..prefix.len()];
-    let prefix = prefix.as_bytes();
-
-    buffer == prefix
+fn is_octal_digit(b: u8) -> bool {
+    (b'0'..=b'7').contains(&b)
 }
 
 #[inline]
@@ -109,162 +98,190 @@ fn receive_event(event_channel: &Sender<TmuxEvent>, event: TmuxEvent) -> Result<
         .map_err(|_| TmuxError::EventChannelClosed)
 }
 
-#[inline]
-fn parse_utf8(buffer: &[u8]) -> Result<&str, TmuxError> {
-    from_utf8(buffer).map_err(|_| TmuxError::ErrorParsingUTF8)
+fn parse_prefixed_id(bytes: &[u8], sigil: u8) -> Option<(u32, usize)> {
+    let offset = usize::from(bytes.first() == Some(&sigil));
+    let (id, digits) = parse_u32_opt(&bytes[offset..])?;
+    Some((id, offset + digits))
 }
 
-#[inline]
 pub fn tmux_parse_line(state: &mut TmuxParserState, buffer: &[u8]) -> Result<usize, TmuxError> {
-    let event_channel = &mut state.event_channel;
-    let command_queue = &mut state.command_queue;
-
-    // TODO: Handle output larger than 65534 bytes
-    // All output from Tmux is ASCII, except %output which we handle separately
-    if buffer.len() == 0 {
+    if buffer.is_empty() {
+        if matches!(state.current_command, Some(TmuxCommand::InitialOutput(_))) {
+            state.empty_line_count += 1;
+        }
         return Ok(0);
     }
 
-    debug!("Tmux output: .{}.", parse_utf8(&buffer)?);
+    let event_channel = &state.event_channel;
 
-    // If buffer is empty or does not start with %, then this is output from a
-    // command we executed
-    if buffer.is_empty() || buffer[0] != b'%' {
-        // This is output from a command we ran
+    // Inside a %begin .. %end/%error command response block, non-protocol lines belong to the command.
+    if state.current_command.is_some()
+        && !buffer.starts_with(b"%end ")
+        && buffer != b"%end"
+        && !buffer.starts_with(b"%error ")
+        && buffer != b"%error"
+    {
         if state.is_error {
-            let stderr = io::stderr();
-            let mut stderr = stderr.lock();
-            stderr.write(buffer).unwrap();
+            warn!(
+                "tmux command error line: {}",
+                String::from_utf8_lossy(buffer)
+            );
         } else if let Some(command) = &state.current_command {
             tmux_command_result(
                 command,
                 buffer,
                 state.result_line,
                 state.empty_line_count,
-                &event_channel,
+                event_channel,
                 &state.ssh_target,
             )?;
         }
 
         state.result_line += 1;
         state.empty_line_count = 0;
-
         return Ok(buffer.len());
     }
 
-    // This is a notification
-    if buffer_starts_with(&buffer, "%output") {
-        // We were given output, we can assume that up until pane_id, output is ASCII
-        let (pane_id, chars_read) = read_first_u32(&buffer[9..]);
-        let output = parse_escaped_output(&buffer[9 + chars_read..], false, 0);
-
-        receive_event(&event_channel, TmuxEvent::Output(pane_id, output, false))?;
-    } else if buffer_starts_with(&buffer, "%begin") {
-        // Beginning of output from a command we executed
-        state.current_command = Some(command_queue.recv_blocking().unwrap());
-    } else if buffer_starts_with(&buffer, "%end") {
-        // End of output from a command we executed
+    if let Some(rest) = buffer.strip_prefix(b"%output ") {
+        if let Some((pane_id, used)) = parse_prefixed_id(rest, b'%') {
+            let payload = rest
+                .get(used..)
+                .and_then(|s| s.strip_prefix(b" "))
+                .unwrap_or(&[]);
+            let output = parse_escaped_output(payload, false, 0);
+            receive_event(event_channel, TmuxEvent::Output(pane_id, output, false))?;
+        }
+    } else if buffer.starts_with(b"%begin ") || buffer == b"%begin" {
+        match state.command_queue.try_recv() {
+            Ok(cmd) => state.current_command = Some(cmd),
+            Err(_) => {
+                // Unexpected %begin (for example, initial tmux attach banner); consume safely.
+                state.current_command = Some(TmuxCommand::Ignored);
+            }
+        }
+        state.is_error = false;
+        state.result_line = 0;
+        state.empty_line_count = 0;
+    } else if buffer.starts_with(b"%end ") || buffer == b"%end" {
         if let Some(current_command) = &state.current_command {
             match current_command {
                 TmuxCommand::InitialOutput(pane_id) => {
                     let pane_id = *pane_id;
                     receive_event(
-                        &event_channel,
+                        event_channel,
                         TmuxEvent::ScrollOutput(pane_id, state.empty_line_count),
                     )?;
-                    receive_event(&event_channel, TmuxEvent::InitialOutputFinished(pane_id))?;
+                    receive_event(event_channel, TmuxEvent::InitialOutputFinished(pane_id))?;
                 }
                 TmuxCommand::ChangeSize(_, _) => {
-                    receive_event(&event_channel, TmuxEvent::SizeChanged)?;
+                    receive_event(event_channel, TmuxEvent::SizeChanged)?;
                 }
                 TmuxCommand::InitialLayout => {
-                    receive_event(&event_channel, TmuxEvent::InitialLayoutFinished)?;
+                    receive_event(event_channel, TmuxEvent::InitialLayoutFinished)?;
+                }
+                TmuxCommand::SyncWindows => {
+                    receive_event(event_channel, TmuxEvent::SyncWindowsFinished)?;
                 }
                 TmuxCommand::ClearScrollback(term_id) => {
-                    receive_event(&event_channel, TmuxEvent::ScrollbackCleared(*term_id))?;
+                    receive_event(event_channel, TmuxEvent::ScrollbackCleared(*term_id))?;
                 }
                 _ => {}
             }
         }
-
         state.current_command = None;
         state.is_error = false;
         state.result_line = 0;
         state.empty_line_count = 0;
-    } else if buffer_starts_with(&buffer, "%error") {
-        // TODO: We still don't actually print the error
-        eprintln!("Error on command {:?}", state.current_command);
-
-        // Command we executed produced an error
+    } else if buffer.starts_with(b"%error ") || buffer == b"%error" {
+        warn!(
+            "tmux reported error for command {:?}",
+            state.current_command
+        );
+        if matches!(state.current_command, Some(TmuxCommand::InitialLayout)) {
+            let _ = receive_event(event_channel, TmuxEvent::InitialLayoutFinished);
+        } else if matches!(state.current_command, Some(TmuxCommand::SyncWindows)) {
+            let _ = receive_event(event_channel, TmuxEvent::SyncWindowsFinished);
+        }
         state.current_command = None;
         state.is_error = false;
         state.result_line = 0;
         state.empty_line_count = 0;
-    } else if buffer_starts_with(&buffer, "%window-pane-changed") {
-        // %window-pane-changed @0 %10
-        let (tab_id, chars_read) = read_first_u32(&buffer[22..]);
-        let buffer = &buffer[22 + chars_read + 1..];
-        let (pane_id, _) = read_first_u32(buffer);
-        debug!(
-            "Tmux event: Window {} focus changed to pane {}",
-            tab_id, pane_id
-        );
-        receive_event(&event_channel, TmuxEvent::PaneFocusChanged(tab_id, pane_id))?;
-    } else if buffer_starts_with(&buffer, "%window-add") {
-        // TODO: Instead of asking for info when creating a new window, ask for info
-        // after receiving this notification
-        // %window-add @32
-    } else if buffer_starts_with(&buffer, "%session-window-changed") {
-        // %session-window-changed $1 @1
-        let (session_id, chars_read) = read_first_u32(&buffer[25..]);
-        let buffer = &buffer[25 + chars_read + 1..];
-        let (tab_id, _) = read_first_u32(buffer);
-        debug!(
-            "Tmux event: Session {} focus changed to window {}",
-            session_id, tab_id
-        );
-        receive_event(&event_channel, TmuxEvent::TabFocusChanged(tab_id))?;
-    } else if buffer_starts_with(&buffer, "%unlinked-window-close") {
-        // %unlinked-window-close @6
-        let (tab_id, _) = read_first_u32(&buffer[24..]);
-        debug!("Tmux event: Tab {} closed", tab_id);
-        receive_event(&event_channel, TmuxEvent::TabClosed(tab_id))?;
-    } else if buffer_starts_with(&buffer, "%layout-change") {
-        // Layout has changed
-        let layout_sync = parse_tmux_layout(&buffer[15..]);
-        receive_event(&event_channel, TmuxEvent::LayoutChanged(layout_sync))?;
-    } else if buffer_starts_with(&buffer, "%session-changed") {
-        // Session has changed
-        let (id, bytes_read) = read_first_u32(&buffer[18..]);
-        let name = parse_utf8(&buffer[18 + bytes_read..])?.to_string();
-        debug!("Tmux event: Session changed ({}): {}", id, name);
-
-        receive_event(&event_channel, TmuxEvent::SessionChanged(id, name))?;
-    } else if buffer_starts_with(&buffer, "%window-renamed") {
-        // Session has changed
-        let (id, bytes_read) = read_first_u32(&buffer[17..]);
-        let name = parse_utf8(&buffer[17 + bytes_read..])?.to_string();
-        debug!("Tmux event: Tab renamed ({}): {}", id, name);
-
-        receive_event(&event_channel, TmuxEvent::TabRenamed(id, name))?;
-    } else if buffer_starts_with(&buffer, "%exit") {
-        // Tmux client has exited
-        let reason = parse_utf8(&buffer[5..])?;
-        debug!("Tmux event: Exit received, reason: {}", reason);
-        receive_event(&event_channel, TmuxEvent::Exit)?;
-        // Stop receiving events
+    } else if let Some(rest) = buffer.strip_prefix(b"%window-pane-changed ") {
+        if let Some((tab_id, used)) = parse_prefixed_id(rest, b'@') {
+            if let Some(after_space) = rest.get(used..).and_then(|s| s.strip_prefix(b" ")) {
+                if let Some((pane_id, _)) = parse_prefixed_id(after_space, b'%') {
+                    receive_event(event_channel, TmuxEvent::PaneFocusChanged(tab_id, pane_id))?;
+                }
+            }
+        }
+    } else if let Some(rest) = buffer
+        .strip_prefix(b"%window-add ")
+        .or_else(|| buffer.strip_prefix(b"%unlinked-window-add "))
+    {
+        if let Some((tab_id, _)) = parse_prefixed_id(rest, b'@') {
+            receive_event(event_channel, TmuxEvent::WindowAdded(tab_id))?;
+        }
+    } else if let Some(rest) = buffer.strip_prefix(b"%session-window-changed ") {
+        if let Some((_, used)) = parse_prefixed_id(rest, b'$') {
+            if let Some(after_space) = rest.get(used..).and_then(|s| s.strip_prefix(b" ")) {
+                if let Some((tab_id, _)) = parse_prefixed_id(after_space, b'@') {
+                    receive_event(event_channel, TmuxEvent::TabFocusChanged(tab_id))?;
+                }
+            }
+        }
+    } else if let Some(rest) = buffer
+        .strip_prefix(b"%window-close ")
+        .or_else(|| buffer.strip_prefix(b"%unlinked-window-close "))
+    {
+        if let Some((tab_id, _)) = parse_prefixed_id(rest, b'@') {
+            receive_event(event_channel, TmuxEvent::TabClosed(tab_id))?;
+        }
+    } else if let Some(rest) = buffer.strip_prefix(b"%layout-change ") {
+        match parse_tmux_layout(rest) {
+            Ok(layout_sync) => {
+                receive_event(event_channel, TmuxEvent::LayoutChanged(layout_sync))?;
+            }
+            Err(err) => warn!("Ignoring malformed %layout-change: {}", err),
+        }
+    } else if let Some(rest) = buffer.strip_prefix(b"%session-changed ") {
+        if let Some((id, used)) = parse_prefixed_id(rest, b'$') {
+            let name_bytes = rest
+                .get(used..)
+                .and_then(|s| s.strip_prefix(b" "))
+                .unwrap_or(&[]);
+            let name = String::from_utf8_lossy(name_bytes).into_owned();
+            receive_event(event_channel, TmuxEvent::SessionChanged(id, name))?;
+        }
+    } else if let Some(rest) = buffer
+        .strip_prefix(b"%window-renamed ")
+        .or_else(|| buffer.strip_prefix(b"%unlinked-window-renamed "))
+    {
+        if let Some((id, used)) = parse_prefixed_id(rest, b'@') {
+            let name_bytes = rest
+                .get(used..)
+                .and_then(|s| s.strip_prefix(b" "))
+                .unwrap_or(&[]);
+            let name: String = String::from_utf8_lossy(name_bytes)
+                .chars()
+                .filter(|c| !c.is_control())
+                .collect();
+            receive_event(event_channel, TmuxEvent::TabRenamed(id, name))?;
+        }
+    } else if let Some(rest) = buffer.strip_prefix(b"%exit") {
+        let reason = from_utf8(rest).unwrap_or("").trim().to_string();
+        debug!("tmux %exit received: {}", reason);
+        receive_event(event_channel, TmuxEvent::Exit(reason))?;
         return Err(TmuxError::ExitEventReceived);
-    } else if buffer_starts_with(&buffer, "%client-session-changed") {
     } else {
-        // Unsupported notification
-        let notification = parse_utf8(&buffer)?;
-        debug!("Tmux event: Unknown notification: {}", notification)
+        debug!(
+            "Unhandled tmux notification: {}",
+            String::from_utf8_lossy(buffer)
+        );
     }
 
     Ok(buffer.len())
 }
 
-#[inline]
 fn tmux_command_result(
     command: &TmuxCommand,
     buffer: &[u8],
@@ -274,39 +291,35 @@ fn tmux_command_result(
     ssh_target: &Option<String>,
 ) -> Result<(), TmuxError> {
     match command {
-        TmuxCommand::TabNew => {
-            let layout_sync = parse_tmux_layout(buffer);
-            receive_event(&event_channel, TmuxEvent::TabNew(layout_sync))?;
-        }
-        TmuxCommand::InitialLayout => {
-            let layout_sync = parse_tmux_layout(buffer);
-            receive_event(&event_channel, TmuxEvent::InitialLayout(layout_sync))?;
-        }
+        TmuxCommand::TabNew => match parse_tmux_layout(buffer) {
+            Ok(layout_sync) => receive_event(event_channel, TmuxEvent::TabNew(layout_sync))?,
+            Err(err) => warn!("Ignoring malformed TabNew layout: {}", err),
+        },
+        TmuxCommand::InitialLayout => match parse_tmux_layout(buffer) {
+            Ok(layout_sync) => receive_event(event_channel, TmuxEvent::InitialLayout(layout_sync))?,
+            Err(err) => warn!("Ignoring malformed InitialLayout line: {}", err),
+        },
+        TmuxCommand::SyncWindows => match parse_tmux_layout(buffer) {
+            Ok(layout_sync) => receive_event(event_channel, TmuxEvent::SyncWindow(layout_sync))?,
+            Err(err) => warn!("Ignoring malformed SyncWindows line: {}", err),
+        },
         TmuxCommand::InitialOutput(pane_id) => {
-            let output = parse_escaped_output(&buffer, result_line > 0, empty_lines);
-
-            // let mut escaped = String::with_capacity(output.len() * 2);
-            // for c in &output {
-            //     if c.is_ascii_control() {
-            //         let x = std::ascii::escape_default(*c);
-            //         for c in x {
-            //             escaped.push(c as char);
-            //         }
-            //     } else {
-            //         escaped.push(*c as char);
-            //     }
-            // }
-            // println!("Tmux initial output for pane {}: |{}|", pane_id, escaped);
-
-            receive_event(&event_channel, TmuxEvent::Output(*pane_id, output, true))?;
+            let output = parse_escaped_output(buffer, result_line > 0, empty_lines);
+            receive_event(event_channel, TmuxEvent::Output(*pane_id, output, true))?;
         }
         TmuxCommand::PaneCurrentPath(term_id) => {
-            let (pane_id, bytes_read) = read_first_u32(&buffer[7..]);
-            // Currently Tmux sends paths of all Terminals in the given Tab, so we need
-            // to filter manually
-            if pane_id == *term_id {
-                let path = parse_utf8(&buffer[7 + bytes_read..])?;
-                open_editor(path, ssh_target);
+            if let Some(rest) = buffer.strip_prefix(b"path: ") {
+                if let Some((pane_id, used)) = parse_prefixed_id(rest, b'%') {
+                    if pane_id == *term_id {
+                        let path_bytes = rest
+                            .get(used..)
+                            .and_then(|s| s.strip_prefix(b" "))
+                            .unwrap_or(&[]);
+                        if let Ok(path) = from_utf8(path_bytes) {
+                            open_editor(path, ssh_target);
+                        }
+                    }
+                }
             }
         }
         _ => {}
@@ -315,16 +328,40 @@ fn tmux_command_result(
     Ok(())
 }
 
-#[inline]
-pub fn read_first_u32(buffer: &[u8]) -> (u32, usize) {
-    let mut i = 0;
-    let mut number: u32 = 0;
+#[cfg(test)]
+mod tests {
+    use super::*;
 
-    // Read buffer char by char (assuming ASCII) and parse number
-    while i < buffer.len() && buffer[i] > 47 && buffer[i] < 58 {
-        number *= 10;
-        number += (buffer[i] - 48) as u32;
-        i += 1;
+    #[test]
+    fn escaped_output_decodes_octal_and_survives_malformed_backslash() {
+        assert_eq!(
+            parse_escaped_output(b"hello\\015\\012", false, 0),
+            b"hello\r\n"
+        );
+        assert_eq!(parse_escaped_output(b"a\\\\b", false, 0), b"a\\b");
+        assert_eq!(parse_escaped_output(b"M-\\M-\\", false, 0), b"M-\\M-\\");
+        assert_eq!(parse_escaped_output(b"trailing\\", false, 0), b"trailing\\");
     }
-    (number, i + 1)
+
+    #[test]
+    fn parses_window_add_close_and_output_notifications() {
+        let (ev_tx, ev_rx) = async_channel::unbounded();
+        let (_cmd_tx, cmd_rx) = async_channel::unbounded();
+        let mut state = TmuxParserState::new(ev_tx, cmd_rx, None);
+
+        tmux_parse_line(&mut state, b"%window-add @7").unwrap();
+        assert!(matches!(
+            ev_rx.try_recv().unwrap(),
+            TmuxEvent::WindowAdded(7)
+        ));
+
+        tmux_parse_line(&mut state, b"%window-close @7").unwrap();
+        assert!(matches!(ev_rx.try_recv().unwrap(), TmuxEvent::TabClosed(7)));
+
+        tmux_parse_line(&mut state, b"%output %12 hi\\012").unwrap();
+        match ev_rx.try_recv().unwrap() {
+            TmuxEvent::Output(12, bytes, false) => assert_eq!(bytes, b"hi\n"),
+            _ => panic!("expected Output event"),
+        }
+    }
 }

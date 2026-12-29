@@ -2,8 +2,8 @@ mod imp;
 
 use glib::{Object, Propagation};
 use gtk4::{
-    gdk::ModifierType, glib, Align, Box, EventControllerKey, GestureClick, Label, Orientation,
-    ShortcutTrigger,
+    gdk::{Key, ModifierType},
+    glib, Align, Box, EventControllerKey, GestureClick, Label, Orientation, ShortcutTrigger,
 };
 use libadwaita::{prelude::*, subclass::prelude::*, PreferencesGroup, PreferencesRow};
 
@@ -19,9 +19,14 @@ impl KeybindingPage {
     pub fn new(app: &IvyApplication) -> Self {
         let page: Self = Object::builder().build();
         page.set_title("Keybindings");
+        page.set_icon_name(Some("preferences-desktop-keyboard-shortcuts-symbolic"));
 
-        // Create a row for each keybinding
-        let group = PreferencesGroup::new();
+        let group = PreferencesGroup::builder()
+            .title("Keyboard Shortcuts")
+            .description(
+                "Double-click a shortcut to rebind. Press Escape to cancel or Backspace to clear.",
+            )
+            .build();
         let keybindings = app.get_keybindings();
         let keybindings: Vec<(Keybinding, Label)> = keybindings
             .into_iter()
@@ -33,41 +38,28 @@ impl KeybindingPage {
             })
             .collect();
 
-        // Listen to keyboard events whenever user wants to assign a keybinding
         let keyboard_ctrl = EventControllerKey::new();
         keyboard_ctrl.connect_key_pressed(glib::clone!(
             #[weak]
             page,
             #[upgrade_or]
             Propagation::Stop,
-            move |_, keyval, keycode, state| {
-                let unicode = keyval.to_unicode();
-                if unicode.is_none() {
-                    return Propagation::Stop;
-                }
-                let unicode = unicode.unwrap();
-
-                // Check for special keys such as ESCAPE and BACKSPACE
-                match keycode {
-                    9 => {
-                        // Handle ESCAPE - ignore
+            move |_, keyval, _, state| {
+                match keyval {
+                    Key::Escape => {
                         page.user_keyboard_input(None);
                     }
-                    22 => {
-                        // Handle Backspace - unassign keybinding
+                    Key::BackSpace => {
                         page.user_keyboard_input(Some(""));
                     }
                     _ => {
-                        let trigger = key_event_to_trigger(unicode, state);
-                        if let Some(trigger) = trigger {
+                        if let Some(trigger) = key_event_to_trigger(keyval, state) {
                             page.user_keyboard_input(Some(&trigger));
                         } else {
-                            // If user pressed something we don't want, ignore it
                             page.user_keyboard_input(None);
                         }
                     }
                 }
-
                 Propagation::Stop
             }
         ));
@@ -84,68 +76,48 @@ impl KeybindingPage {
         let imp = self.imp();
         let old_listener = imp.listening.get();
 
-        // If listen is false, it means we stop listening in any case
-        if listen == false {
+        if !listen {
             if let Some(old_listener) = old_listener {
-                // Stop listening
                 imp.enable_keyboard(false);
                 imp.update_label_text(old_listener, false);
                 imp.listening.replace(None);
             }
-
             return;
         }
 
-        // Check if we are already listening to a row
         if let Some(old_listener) = old_listener {
-            // If we are already listening to this row, we are done
             if old_listener == new_listener {
                 return;
             }
-
-            // Listening focus has changed, reset the name
             imp.update_label_text(old_listener, false);
         }
 
-        // Start listening
         imp.listening.replace(Some(new_listener));
         imp.enable_keyboard(true);
-        // Show to user that we are listening for new keybinding
         imp.update_label_text(new_listener, true);
     }
 
     fn user_keyboard_input(&self, new_keybinding: Option<&str>) {
         let imp = self.imp();
-
-        // Check if we are listening
-        let listener = match imp.listening.take() {
-            Some(listener) => listener,
-            None => {
-                // This should not happen!!
-                panic!("Keybinding user input detected, but we are not listening for one!");
-            }
+        let Some(listener) = imp.listening.take() else {
+            return;
         };
 
         if let Some(new_keybinding) = new_keybinding {
             let mut keybindings = imp.keybindings.borrow_mut();
-
-            // Wrap it in {} so 'keybinding' borrow is dropped
             let new_trigger = ShortcutTrigger::parse_string(new_keybinding);
-            let action = {
-                let (keybinding, _) = keybindings.get_mut(listener).unwrap();
-                keybinding.trigger = new_trigger.clone();
-                keybinding.action
+            let Some((slot, _)) = keybindings.get_mut(listener) else {
+                imp.enable_keyboard(false);
+                return;
             };
+            slot.trigger = new_trigger.clone();
+            let action = slot.action;
 
-            // Walk through keybindings and check for keybinding collisions
             if let Some(trigger) = new_trigger {
                 for (keybinding, label) in keybindings.iter_mut() {
-                    // Don't unbind self
                     if keybinding.action == action {
                         continue;
                     }
-
-                    // If new trigger collides with an existing one, unbind the existing one
                     if let Some(collision) = &keybinding.trigger {
                         if trigger.equal(collision) {
                             keybinding.trigger = None;
@@ -156,16 +128,25 @@ impl KeybindingPage {
             }
         }
 
-        // Stop listening
         imp.enable_keyboard(false);
-
-        // Update displayed Keybinding
         imp.update_label_text(listener, false);
+
+        if let Some(root) = self.root() {
+            if let Ok(win) = root.downcast::<gtk4::Window>() {
+                if let Some(app) = win
+                    .application()
+                    .and_then(|a| a.downcast::<IvyApplication>().ok())
+                {
+                    app.update_keybindings(self.get_keybindings());
+                }
+            }
+        }
     }
 
     pub fn get_keybindings(&self) -> Vec<Keybinding> {
-        let keybindings = self.imp().keybindings.borrow();
-        keybindings
+        self.imp()
+            .keybindings
+            .borrow()
             .iter()
             .map(|(keybinding, _)| keybinding.clone())
             .collect()
@@ -177,7 +158,7 @@ fn create_keybinding_row(
     keybinding: &Keybinding,
     page: &KeybindingPage,
 ) -> (PreferencesRow, Label) {
-    let row_box = Box::new(Orientation::Horizontal, 0);
+    let row_box = Box::new(Orientation::Horizontal, 8);
 
     let description = Label::builder()
         .label(keybinding.description)
@@ -186,7 +167,10 @@ fn create_keybinding_row(
         .build();
     row_box.append(&description);
 
-    let accelerator_label = Label::builder().halign(Align::End).build();
+    let accelerator_label = Label::builder()
+        .halign(Align::End)
+        .css_classes(["monospace", "dim-label"])
+        .build();
     set_text_from_trigger(&accelerator_label, &keybinding.trigger);
     row_box.append(&accelerator_label);
 
@@ -195,13 +179,11 @@ fn create_keybinding_row(
         .css_classes(["setting_row"])
         .build();
 
-    // Handle losing focus
     row.connect_has_focus_notify(glib::clone!(
         #[weak]
         page,
         move |row| {
-            // Stop listening if row loses focus
-            if row.has_focus() == false {
+            if !row.has_focus() {
                 page.row_listening_changed(idx, false);
             }
         }
@@ -212,12 +194,9 @@ fn create_keybinding_row(
         #[weak]
         page,
         move |_, count, _, _| {
-            if count < 2 {
-                return;
+            if count >= 2 {
+                page.row_listening_changed(idx, true);
             }
-
-            // Row was double clicked, start listening for keyboard input
-            page.row_listening_changed(idx, true);
         }
     ));
     row.add_controller(gesture_ctrl);
@@ -228,15 +207,14 @@ fn create_keybinding_row(
 #[inline]
 fn set_text_from_trigger(label: &Label, trigger: &Option<ShortcutTrigger>) {
     if let Some(trigger) = trigger {
-        let text = trigger.to_str();
-        label.set_label(text.as_str());
+        label.set_label(trigger.to_str().as_str());
     } else {
-        label.set_label("");
+        label.set_label("Disabled");
     }
 }
 
 #[inline]
-fn key_event_to_trigger(unicode: char, state: ModifierType) -> Option<String> {
+fn key_event_to_trigger(keyval: Key, state: ModifierType) -> Option<String> {
     let mut ret = String::new();
     let mut modifier_count = 0;
     if state.contains(ModifierType::CONTROL_MASK) {
@@ -252,12 +230,27 @@ fn key_event_to_trigger(unicode: char, state: ModifierType) -> Option<String> {
         modifier_count += 1;
     }
 
-    // There should be at least 1 modifier, so we don't get keybindings such as a single
-    // character
-    if modifier_count < 1 {
+    let is_function_key = matches!(
+        keyval,
+        Key::F1
+            | Key::F2
+            | Key::F3
+            | Key::F4
+            | Key::F5
+            | Key::F6
+            | Key::F7
+            | Key::F8
+            | Key::F9
+            | Key::F10
+            | Key::F11
+            | Key::F12
+    );
+
+    if modifier_count < 1 && !is_function_key {
         return None;
     }
 
-    ret.push(unicode);
+    let key_name = keyval.name()?;
+    ret.push_str(&key_name);
     Some(ret)
 }

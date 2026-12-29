@@ -120,7 +120,72 @@ install -Dm644 data/com.keepsh.App.desktop ~/.local/share/applications/com.keeps
 install -Dm644 data/com.keepsh.App.svg ~/.local/share/icons/hicolor/scalable/apps/com.keepsh.App.svg
 ```
 
-Prebuilt `.deb`, `.rpm`, and `.tar.gz` packages are published on [GitHub Releases](https://github.com/arilaprilio/keepsh/releases) on every `v*` tag via GitHub Actions. See [INSTALL.md](INSTALL.md) for local packaging instructions.
+Prebuilt packages are published automatically on [GitHub Releases](https://github.com/arilaprilio/keepsh/releases) on every `v*` tag via GitHub Actions:
+
+- **AppImage (Single-File Linux Bundle)**: `keepsh-vX.Y.Z-x86_64.AppImage`
+- **Portable Archives**: `keepsh-vX.Y.Z-linux-x86_64-portable.tar.gz` and `.zip`
+- **Ubuntu / Debian Installer**: `keepsh_*_amd64.deb`
+- **Fedora / RHEL Installer**: `keepsh-*.x86_64.rpm`
+- **Checksums**: `SHA256SUMS.txt`
+
+### AppImage (Single-File Executable)
+
+Download `keepsh-vX.Y.Z-x86_64.AppImage` from [GitHub Releases](https://github.com/arilaprilio/keepsh/releases):
+
+```bash
+chmod +x keepsh-v0.1.0-x86_64.AppImage
+./keepsh-v0.1.0-x86_64.AppImage
+```
+
+On systems without FUSE2 installed (such as Ubuntu 24.04+ or WSL2), run with:
+
+```bash
+./keepsh-v0.1.0-x86_64.AppImage --appimage-extract-and-run
+```
+
+> Compatibility note: AppImages are built on Ubuntu 24.04 (`glibc >= 2.39`), targeting modern Linux distributions (Ubuntu 24.04+, Linux Mint 22+, Fedora 40+, Arch Linux, Debian 13+, and WSL Ubuntu 24.04/26.04).
+
+### Portable Version (No Installation Required)
+
+Download `keepsh-vX.Y.Z-linux-x86_64-portable.tar.gz` (or `.zip`) from [GitHub Releases](https://github.com/arilaprilio/keepsh/releases) and extract it anywhere:
+
+```bash
+tar -xzf keepsh-v0.1.0-linux-x86_64-portable.tar.gz
+cd keepsh-v0.1.0-linux-x86_64-portable
+
+# Option A: True portable mode (keeps config, profiles, and encrypted vault inside ./portable-data/)
+./keepsh-portable
+
+# Option B: Run directly using standard ~/.config/keepsh and ~/.local/share/keepsh
+./keepsh
+
+# Option C: Optional user install into ~/.local (no sudo required)
+./install-user.sh
+```
+
+> Note: Portable builds require the standard GTK4/Libadwaita/VTE4 runtime libraries on the system (preinstalled on most GNOME desktops; on minimal Ubuntu/Debian/WSL installs run `sudo apt install libgtk-4-1 libadwaita-1-0 libvte-2.91-gtk4-0 libsecret-1-0`).
+
+See [INSTALL.md](INSTALL.md) for local `.deb`, `.rpm`, and Flatpak packaging instructions.
+
+### Running on Windows (WSL2 / WSLg)
+
+Keepsh runs on Windows 10 and Windows 11 through **WSL2 with WSLg** (a standalone native Windows `.exe` without WSL is not supported because VTE4 is Linux/Unix-only). On WSL, Keepsh automatically selects X11/Cairo defaults and uses its AES-256-GCM encrypted local vault when no Secret Service daemon is running.
+
+- **Option 1 (Automatic Start Menu entry)**: Install the `.deb` package from [GitHub Releases](https://github.com/arilaprilio/keepsh/releases) inside your Ubuntu WSL distro:
+
+  ```bash
+  sudo apt install ./keepsh_*_amd64.deb
+  ```
+
+  WSLg automatically creates a **Keepsh** entry in your Windows Start Menu from `/usr/share/applications/com.keepsh.App.desktop`.
+
+- **Option 2 (Manual Desktop shortcut)**: If you installed the binary to `~/.local/bin/keepsh`, right-click your Windows Desktop, choose **New > Shortcut**, and set the target to:
+
+  ```text
+  wslg.exe -- bash -lc "$HOME/.local/bin/keepsh"
+  ```
+
+  Using `wslg.exe` launches Keepsh directly without flashing a console window.
 
 ---
 

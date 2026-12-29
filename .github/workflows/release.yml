@@ -34,7 +34,12 @@ jobs:
             libssh2-1-dev \
             libsecret-1-dev \
             tmux \
-            appstream
+            appstream \
+            zip \
+            patchelf \
+            desktop-file-utils \
+            librsvg2-dev \
+            libglib2.0-dev-bin
 
       - name: Setup Rust toolchain
         uses: dtolnay/rust-toolchain@stable
@@ -71,15 +76,18 @@ jobs:
 
           strip target/release/keepsh
 
-          # 1. Portable Linux tarball (binary + desktop entry + icon + docs)
-          STAGE="keepsh-${TAG}-linux-x86_64"
+          # 1. Portable Linux archives (.tar.gz and .zip) with zero-install portable launcher
+          STAGE="keepsh-${TAG}-linux-x86_64-portable"
           mkdir -p "${STAGE}"
           cp target/release/keepsh "${STAGE}/"
+          install -m755 packaging/portable/keepsh-portable "${STAGE}/keepsh-portable"
+          install -m755 packaging/portable/install-user.sh "${STAGE}/install-user.sh"
           cp data/com.keepsh.App.desktop "${STAGE}/"
           cp data/com.keepsh.App.svg "${STAGE}/"
           cp data/com.keepsh.App.metainfo.xml "${STAGE}/"
           cp README.md LICENSE "${STAGE}/"
           tar -czf "dist/${STAGE}.tar.gz" "${STAGE}"
+          zip -rq "dist/${STAGE}.zip" "${STAGE}"
 
           # 2. Debian / Ubuntu .deb package
           cargo deb --no-build --no-strip -o dist/
@@ -87,7 +95,43 @@ jobs:
           # 3. Fedora / RHEL .rpm package
           cargo generate-rpm -o dist/
 
-          # 4. SHA-256 checksums for all artifacts
+      - name: Build Linux x86_64 AppImage
+        shell: bash
+        run: |
+          set -euo pipefail
+          TAG="${GITHUB_REF_NAME:-dev}"
+          TOOLS_DIR="${RUNNER_TEMP}/appimage-tools"
+          mkdir -p "${TOOLS_DIR}" AppDir/usr/share/metainfo
+
+          curl -fSL -o "${TOOLS_DIR}/linuxdeploy" \
+            "https://github.com/linuxdeploy/linuxdeploy/releases/download/continuous/linuxdeploy-x86_64.AppImage"
+          curl -fSL -o "${TOOLS_DIR}/linuxdeploy-plugin-appimage" \
+            "https://github.com/linuxdeploy/linuxdeploy-plugin-appimage/releases/download/continuous/linuxdeploy-plugin-appimage-x86_64.AppImage"
+          curl -fSL -o "${TOOLS_DIR}/linuxdeploy-plugin-gtk.sh" \
+            "https://raw.githubusercontent.com/linuxdeploy/linuxdeploy-plugin-gtk/master/linuxdeploy-plugin-gtk.sh"
+          chmod +x "${TOOLS_DIR}/linuxdeploy" "${TOOLS_DIR}/linuxdeploy-plugin-appimage" "${TOOLS_DIR}/linuxdeploy-plugin-gtk.sh"
+
+          cp data/com.keepsh.App.metainfo.xml AppDir/usr/share/metainfo/com.keepsh.App.metainfo.xml
+
+          export PATH="${TOOLS_DIR}:${PATH}"
+          export ARCH=x86_64
+          export APPIMAGE_EXTRACT_AND_RUN=1
+          export NO_STRIP=true
+          export DEPLOY_GTK_VERSION=4
+          export OUTPUT="dist/keepsh-${TAG}-x86_64.AppImage"
+
+          "${TOOLS_DIR}/linuxdeploy" \
+            --appdir AppDir \
+            --executable target/release/keepsh \
+            --desktop-file data/com.keepsh.App.desktop \
+            --icon-file data/com.keepsh.App.svg \
+            --plugin gtk \
+            --output appimage
+
+      - name: Generate SHA-256 checksums
+        shell: bash
+        run: |
+          set -euo pipefail
           (cd dist && sha256sum * > SHA256SUMS.txt)
           ls -lh dist/
 

@@ -1,0 +1,15 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# Launches Keepsh in portable mode, storing configuration, saved VPS profiles,
+# and the encrypted local credential vault inside ./portable-data/ next to this script.
+SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+DATA_ROOT="${SCRIPT_DIR}/portable-data"
+
+mkdir -p "${DATA_ROOT}/config" "${DATA_ROOT}/data"
+chmod 700 "${DATA_ROOT}" "${DATA_ROOT}/config" "${DATA_ROOT}/data"
+
+export XDG_CONFIG_HOME="${DATA_ROOT}/config"
+export XDG_DATA_HOME="${DATA_ROOT}/data"
+
+exec "${SCRIPT_DIR}/keepsh" "$@"

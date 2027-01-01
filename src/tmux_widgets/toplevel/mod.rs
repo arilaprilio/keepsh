@@ -24,7 +24,6 @@ impl TmuxTopLevel {
         let top_level: TmuxTopLevel = Object::builder().build();
         top_level.set_vexpand(true);
         top_level.set_hexpand(true);
-        top_level.set_focusable(true);
 
         top_level.imp().init_values(tab_view, window, tab_id);
 
@@ -156,19 +155,19 @@ impl TmuxTopLevel {
         }
     }
 
-    pub fn focus_current_terminal(&self) {
+    pub fn focus_current_terminal(&self) -> bool {
         let imp = self.imp();
         let focused_terminal = imp.focused_terminal.get();
         let registered_terminals = imp.terminals.borrow();
         for terminal in registered_terminals.iter() {
             if terminal.id() == focused_terminal {
-                terminal.grab_focus();
-                return;
+                return terminal.grab_focus();
             }
         }
         if let Some(first) = registered_terminals.first() {
-            first.grab_focus();
+            return first.grab_focus();
         }
+        false
     }
 
     pub fn open_rename_modal(&self) {

@@ -76,6 +76,8 @@ pub struct Keybindings {
     open_editor_cwd: String,
     #[serde(default = "default_clear_scrollback")]
     clear_scrollback: String,
+    #[serde(default = "default_scroll_to_bottom")]
+    scroll_to_bottom: String,
     #[serde(default = "default_select_tab_1")]
     select_tab_1: String,
     #[serde(default = "default_select_tab_2")]
@@ -208,6 +210,11 @@ impl Keybindings {
                 "Clear scrollback",
             ),
             Keybinding::new(
+                &self.scroll_to_bottom,
+                KeyboardAction::ScrollToBottom,
+                "Scroll terminal to bottom",
+            ),
+            Keybinding::new(
                 &self.open_editor_cwd,
                 KeyboardAction::OpenEditorCwd,
                 "Open remote path in editor",
@@ -294,6 +301,7 @@ impl Keybindings {
                 KeyboardAction::PasteClipboard => self.paste_clipboard = trigger,
                 KeyboardAction::OpenEditorCwd => self.open_editor_cwd = trigger,
                 KeyboardAction::ClearScrollback => self.clear_scrollback = trigger,
+                KeyboardAction::ScrollToBottom => self.scroll_to_bottom = trigger,
                 KeyboardAction::SelectTab(1) => self.select_tab_1 = trigger,
                 KeyboardAction::SelectTab(2) => self.select_tab_2 = trigger,
                 KeyboardAction::SelectTab(3) => self.select_tab_3 = trigger,
@@ -393,6 +401,7 @@ impl Default for Keybindings {
             rename_tab: default_rename_tab(),
             open_editor_cwd: default_open_editor_cwd(),
             clear_scrollback: default_clear_scrollback(),
+            scroll_to_bottom: default_scroll_to_bottom(),
             select_tab_1: default_select_tab_1(),
             select_tab_2: default_select_tab_2(),
             select_tab_3: default_select_tab_3(),
@@ -481,6 +490,9 @@ fn default_open_editor_cwd() -> String {
 fn default_clear_scrollback() -> String {
     "<Ctrl><Shift>h".to_string()
 }
+fn default_scroll_to_bottom() -> String {
+    "<Ctrl>e".to_string()
+}
 fn default_select_tab_1() -> String {
     "<Alt>1".to_string()
 }
@@ -537,6 +549,26 @@ mod tests {
             ModifierType::CONTROL_MASK,
             Key::t,
             ctrl_shift,
+        ));
+
+        assert_eq!(kb.scroll_to_bottom, "<Ctrl>e");
+        assert!(matches_keyval_and_mods(
+            Key::e,
+            ModifierType::CONTROL_MASK,
+            Key::e,
+            ModifierType::CONTROL_MASK,
+        ));
+        assert!(matches_keyval_and_mods(
+            Key::E,
+            ModifierType::CONTROL_MASK | ModifierType::LOCK_MASK,
+            Key::e,
+            ModifierType::CONTROL_MASK,
+        ));
+        assert!(!matches_keyval_and_mods(
+            Key::E,
+            ctrl_shift,
+            Key::e,
+            ModifierType::CONTROL_MASK,
         ));
     }
 }

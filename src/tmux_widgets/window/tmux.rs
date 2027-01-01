@@ -159,6 +159,7 @@ impl IvyTmuxWindow {
                         tab_view.set_selected_page(&page);
                     }
                 }
+                self.focus_active_terminal_deferred();
             }
             TmuxEvent::TabNew(layout_sync) => {
                 let tab_id = layout_sync.tab_id;
@@ -168,8 +169,8 @@ impl IvyTmuxWindow {
                 {
                     let page = tab_view.page(&top_level);
                     tab_view.set_selected_page(&page);
-                    top_level.focus_current_terminal();
                 }
+                self.focus_active_terminal_deferred();
                 self.persist_workspace_metadata(true);
                 if let Some(app) = self.app() {
                     app.refresh_vps_manager();
@@ -226,6 +227,7 @@ impl IvyTmuxWindow {
                     let page = tab_view.page(&top_level);
                     tab_view.set_selected_page(&page);
                 }
+                self.focus_active_terminal_deferred();
 
                 imp.init_layout_finished.replace(TmuxInitState::SyncingSize);
                 self.resync_tmux_size();

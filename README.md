@@ -51,6 +51,7 @@ All shortcuts can be customized in **Preferences > Keybindings**.
 | `Ctrl+Alt+A` | Rename current tab |
 | `Ctrl+Shift+R` | Reconnect to VPS |
 | `Ctrl+Shift+H` | Clear scrollback |
+| `Ctrl+E` | Scroll terminal to bottom |
 | `Ctrl++` / `Ctrl+-` / `Ctrl+0` | Zoom in / Zoom out / Reset font size |
 | `F11` | Toggle fullscreen |
 | `Ctrl+F` (in VPS Manager) | Filter saved servers |

@@ -25,11 +25,10 @@ impl ObjectImpl for TerminalPriv {
 
 impl WidgetImpl for TerminalPriv {
     fn grab_focus(&self) -> bool {
-        self.parent_grab_focus();
         if let Some(vte) = self.vte.borrow().as_ref() {
             vte.grab_focus()
         } else {
-            false
+            self.parent_grab_focus()
         }
     }
 }

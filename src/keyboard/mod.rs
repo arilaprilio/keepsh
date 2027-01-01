@@ -36,6 +36,7 @@ pub enum KeyboardAction {
     PasteClipboard,
     OpenEditorCwd,
     ClearScrollback,
+    ScrollToBottom,
 }
 
 /// Encodes a GTK4 key press into hex byte arguments appended to a `tmux send-keys -H` command.

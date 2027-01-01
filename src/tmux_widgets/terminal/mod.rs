@@ -234,6 +234,24 @@ impl TmuxTerminal {
         }
     }
 
+    pub fn scroll_to_bottom(&self) {
+        if let Some(vte) = try_borrow_clone(&self.imp().vte) {
+            if let Some(vadj) = vte.vadjustment() {
+                let bottom = (vadj.upper() - vadj.page_size()).max(vadj.lower());
+                vadj.set_value(bottom);
+                return;
+            }
+        }
+        if let Some(scrolled) = self
+            .child()
+            .and_then(|c| c.downcast::<ScrolledWindow>().ok())
+        {
+            let vadj = scrolled.vadjustment();
+            let bottom = (vadj.upper() - vadj.page_size()).max(vadj.lower());
+            vadj.set_value(bottom);
+        }
+    }
+
     pub fn set_search_pattern(&self, pattern: &str, case_sensitive: bool, use_regex: bool) -> bool {
         let Some(vte) = try_borrow_clone(&self.imp().vte) else {
             return false;
@@ -332,6 +350,7 @@ fn handle_keyboard_event(
         KeyboardAction::ZoomOut => window.adjust_font_scale(-1.0),
         KeyboardAction::ZoomReset => window.reset_font_scale(),
         KeyboardAction::ToggleFullscreen => window.toggle_fullscreen_mode(),
+        KeyboardAction::ScrollToBottom => window.scroll_active_terminal_to_bottom(),
         _ => {
             window.tmux_handle_keybinding(action, pane_id);
         }

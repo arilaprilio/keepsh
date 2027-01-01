@@ -45,6 +45,10 @@ impl ObjectImpl for TopLevelPriv {}
 
 // Trait shared by all widgets
 impl WidgetImpl for TopLevelPriv {
+    fn grab_focus(&self) -> bool {
+        self.obj().focus_current_terminal()
+    }
+
     fn unrealize(&self) {
         // Drop all references here in unrealize (and do it first),
         // to break any circular dependencies

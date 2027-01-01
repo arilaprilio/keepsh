@@ -1,9 +1,3 @@
-use std::{
-    io::{ErrorKind, Write},
-    thread,
-    time::{Duration, Instant},
-};
-
 use gtk4::gdk::{Key, ModifierType};
 use log::debug;
 
@@ -14,37 +8,7 @@ use crate::{
     tmux_api::TmuxCommand,
 };
 
-use super::TmuxAPI;
-
-const WRITE_RETRY_TIMEOUT: Duration = Duration::from_secs(3);
-
-fn write_all_nonblocking(stream: &mut dyn Write, mut data: &[u8]) -> Result<(), TmuxError> {
-    let deadline = Instant::now() + WRITE_RETRY_TIMEOUT;
-    while !data.is_empty() {
-        match stream.write(data) {
-            Ok(0) => {
-                return Err(TmuxError::SshClosed);
-            }
-            Ok(n) => {
-                data = &data[n..];
-            }
-            Err(err)
-                if err.kind() == ErrorKind::WouldBlock || err.kind() == ErrorKind::Interrupted =>
-            {
-                if Instant::now() >= deadline {
-                    return Err(TmuxError::WriteFailed(
-                        "timed out waiting to write to tmux".into(),
-                    ));
-                }
-                thread::sleep(Duration::from_millis(2));
-            }
-            Err(err) => {
-                return Err(TmuxError::WriteFailed(err.to_string()));
-            }
-        }
-    }
-    Ok(())
-}
+use super::{OutgoingMsg, TmuxAPI};
 
 /// Builds the tmux control-mode `new-window` command for creating a new persistent tab.
 /// Avoids `-t %pane` because tmux `new-window` rejects pane targets; `#{pane_current_path}`
@@ -78,10 +42,13 @@ impl TmuxAPI {
             .map_err(|_| TmuxError::EventChannelClosed)?;
 
         debug!("Sending tmux command: {}", cmd);
-        let mut stdin_stream = self.stdin_stream.borrow_mut();
-        write_all_nonblocking(&mut **stdin_stream, cmd.as_bytes())?;
-        write_all_nonblocking(&mut **stdin_stream, b"\n")?;
-        let _ = stdin_stream.flush();
+        let mut line = String::with_capacity(cmd.len() + 1);
+        line.push_str(cmd);
+        line.push('\n');
+        self.outgoing
+            .send(OutgoingMsg::Command(line))
+            .map_err(|_| TmuxError::SshClosed)?;
+        let _ = self.waker.wake();
 
         Ok(())
     }
@@ -186,10 +153,6 @@ impl TmuxAPI {
     pub fn close_tab_by_id(&self, tab_id: u32) -> Result<(), TmuxError> {
         let cmd = format!("kill-window -t @{}", tab_id);
         self.send_event(TmuxCommand::TabClose, &cmd)
-    }
-
-    pub fn detach_client(&self) -> Result<(), TmuxError> {
-        self.send_event(TmuxCommand::Detach, "detach-client")
     }
 
     pub fn kill_current_session(&self) -> Result<(), TmuxError> {

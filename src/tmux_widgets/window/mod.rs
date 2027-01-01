@@ -209,6 +209,11 @@ impl IvyTmuxWindow {
         menu_box.append(&manager_btn);
         menu_box.append(&settings_btn);
         menu_popover.set_child(Some(&menu_box));
+        menu_popover.connect_closed(glib::clone!(
+            #[weak]
+            window,
+            move |_| window.focus_active_terminal_deferred()
+        ));
 
         let menu_button = MenuButton::builder()
             .icon_name("open-menu-symbolic")
@@ -431,6 +436,11 @@ impl IvyTmuxWindow {
                 tab_switcher_search.grab_focus();
             }
         ));
+        tab_switcher_popover.connect_closed(glib::clone!(
+            #[weak]
+            window,
+            move |_| window.focus_active_terminal_deferred()
+        ));
         tab_switcher_search.connect_search_changed(glib::clone!(
             #[weak]
             window,
@@ -459,6 +469,7 @@ impl IvyTmuxWindow {
             .hexpand(true)
             .autohide(false)
             .can_focus(false)
+            .focus_on_click(false)
             .expand_tabs(false)
             .view(&tab_view)
             .build();
@@ -509,7 +520,10 @@ impl IvyTmuxWindow {
         tab_view.connect_selected_page_notify(glib::clone!(
             #[weak]
             window,
-            move |_| window.update_tab_strip_controls()
+            move |_| {
+                window.update_tab_strip_controls();
+                window.focus_active_terminal_deferred();
+            }
         ));
 
         // Connection status banner (reconnect / cancel / error).
@@ -748,6 +762,10 @@ impl IvyTmuxWindow {
                                 window.reset_font_scale();
                                 return Propagation::Stop;
                             }
+                            KeyboardAction::ScrollToBottom if !window.is_search_input_focused() => {
+                                window.scroll_active_terminal_to_bottom();
+                                return Propagation::Stop;
+                            }
                             _ => {}
                         }
                     }
@@ -789,6 +807,65 @@ impl IvyTmuxWindow {
             let cfg = app.get_terminal_config_for_profile(updated);
             self.update_terminal_config(&cfg);
         }
+    }
+
+    fn is_search_input_focused(&self) -> bool {
+        let imp = self.imp();
+        if let Some(entry) = try_borrow_clone(&imp.search_entry) {
+            if entry.has_focus() {
+                return true;
+            }
+        }
+        if let Some(entry) = try_borrow_clone(&imp.tab_switcher_search) {
+            if entry.has_focus() {
+                return true;
+            }
+        }
+        false
+    }
+
+    pub fn scroll_active_terminal_to_bottom(&self) {
+        if let Some(term) = self.active_terminal() {
+            term.scroll_to_bottom();
+            let _ = term.grab_focus();
+        }
+    }
+
+    pub fn focus_active_terminal_now(&self) -> bool {
+        let imp = self.imp();
+        if let Some(sb) = try_borrow_clone(&imp.search_bar) {
+            if sb.is_search_mode() {
+                return false;
+            }
+        }
+        if let Some(pop) = try_borrow_clone(&imp.tab_switcher_popover) {
+            if pop.is_visible() {
+                return false;
+            }
+        }
+        let Some(tab_view) = try_borrow_clone(&imp.tab_view) else {
+            return false;
+        };
+        let Some(page) = tab_view.selected_page() else {
+            return false;
+        };
+        if let Ok(tl) = page.child().downcast::<TmuxTopLevel>() {
+            return tl.focus_current_terminal();
+        }
+        false
+    }
+
+    /// Focuses the active tab's VTE terminal both immediately and on the next main-loop idle
+    /// tick so focus reliably lands after GTK finishes click, page-map, or popover-close cycles.
+    pub fn focus_active_terminal_deferred(&self) {
+        let _ = self.focus_active_terminal_now();
+        glib::idle_add_local_once(glib::clone!(
+            #[weak(rename_to = window)]
+            self,
+            move || {
+                let _ = window.focus_active_terminal_now();
+            }
+        ));
     }
 
     pub fn update_tab_strip_controls(&self) {
@@ -923,10 +1000,8 @@ impl IvyTmuxWindow {
                     if let Some(pop) = &pop_for_select {
                         pop.popdown();
                     }
-                    if let Ok(tl) = page_for_select.child().downcast::<TmuxTopLevel>() {
-                        tl.focus_current_terminal();
-                    }
                     window.update_tab_strip_controls();
+                    window.focus_active_terminal_deferred();
                 }
             ));
             row_box.append(&select_btn);
@@ -987,9 +1062,7 @@ impl IvyTmuxWindow {
                 if let Some(pop) = try_borrow_clone(&imp.tab_switcher_popover) {
                     pop.popdown();
                 }
-                if let Ok(tl) = page.child().downcast::<TmuxTopLevel>() {
-                    tl.focus_current_terminal();
-                }
+                self.focus_active_terminal_deferred();
                 break;
             }
         }
@@ -1712,9 +1785,7 @@ impl IvyTmuxWindow {
             let prev = if pos <= 0 { n - 1 } else { pos - 1 };
             let page = tab_view.nth_page(prev);
             tab_view.set_selected_page(&page);
-            if let Ok(tl) = page.child().downcast::<TmuxTopLevel>() {
-                tl.focus_current_terminal();
-            }
+            self.focus_active_terminal_deferred();
         }
     }
 
@@ -1731,9 +1802,7 @@ impl IvyTmuxWindow {
             let next = (pos + 1) % n;
             let page = tab_view.nth_page(next);
             tab_view.set_selected_page(&page);
-            if let Ok(tl) = page.child().downcast::<TmuxTopLevel>() {
-                tl.focus_current_terminal();
-            }
+            self.focus_active_terminal_deferred();
         }
     }
 
@@ -1745,9 +1814,7 @@ impl IvyTmuxWindow {
         if idx >= 0 && idx < tab_view.n_pages() {
             let page = tab_view.nth_page(idx);
             tab_view.set_selected_page(&page);
-            if let Ok(tl) = page.child().downcast::<TmuxTopLevel>() {
-                tl.focus_current_terminal();
-            }
+            self.focus_active_terminal_deferred();
         }
     }
 

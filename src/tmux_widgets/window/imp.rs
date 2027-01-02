@@ -2,7 +2,9 @@ use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
 use glib::Propagation;
-use gtk4::{Box as GtkBox, Button, Label, Popover, SearchBar, SearchEntry, Stack, ToggleButton};
+use gtk4::{
+    Box as GtkBox, Button, Label, Popover, SearchBar, SearchEntry, Spinner, Stack, ToggleButton,
+};
 use libadwaita::subclass::prelude::*;
 use libadwaita::{glib, prelude::*, ApplicationWindow, Banner, StatusPage, TabView};
 
@@ -32,6 +34,8 @@ pub struct IvyWindowPriv {
     pub tab_count_label: RefCell<Option<Label>>,
     pub prev_tab_btn: RefCell<Option<Button>>,
     pub next_tab_btn: RefCell<Option<Button>>,
+    pub new_tab_btn: RefCell<Option<Button>>,
+    pub new_tab_spinner: RefCell<Option<Spinner>>,
     pub tab_switcher_popover: RefCell<Option<Popover>>,
     pub tab_switcher_list: RefCell<Option<GtkBox>>,
     pub tab_switcher_search: RefCell<Option<SearchEntry>>,
@@ -53,7 +57,11 @@ pub struct IvyWindowPriv {
     pub detaching: Cell<bool>,
     pub allow_immediate_close: Cell<bool>,
     pub closing_from_tmux: Cell<bool>,
-    pub seen_layout_tabs: RefCell<Vec<u32>>,
+    pub initial_layout_requested: Cell<bool>,
+    pub sync_in_flight: Cell<bool>,
+    pub pending_new_tab: Cell<bool>,
+    pub pending_new_tab_gen: Cell<u64>,
+    pub layout_sync_gen: Cell<u64>,
     pub pending_restore_tab_names: RefCell<Vec<String>>,
     pub transient_password: RefCell<Option<String>>,
     pub transient_passphrase: RefCell<Option<String>>,
@@ -83,6 +91,8 @@ impl ObjectImpl for IvyWindowPriv {
         self.tab_count_label.take();
         self.prev_tab_btn.take();
         self.next_tab_btn.take();
+        self.new_tab_btn.take();
+        self.new_tab_spinner.take();
         self.tab_switcher_popover.take();
         self.tab_switcher_list.take();
         self.tab_switcher_search.take();

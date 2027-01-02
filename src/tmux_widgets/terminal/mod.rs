@@ -42,6 +42,7 @@ impl TmuxTerminal {
             .font_desc(config.font.as_ref())
             .audible_bell(config.terminal_bell)
             .scrollback_lines(config.scrollback_lines)
+            .scroll_on_keystroke(true)
             .allow_hyperlink(true)
             .build();
 
@@ -95,6 +96,11 @@ impl TmuxTerminal {
             move |eventctl, keyval, keycode, state| {
                 if let Some(event) = eventctl.current_event() {
                     if let Some(action) = app.handle_keyboard_event(event) {
+                        log::debug!(
+                            "Terminal shortcut triggered (pane=%{}): {:?}",
+                            pane_id,
+                            action
+                        );
                         handle_keyboard_event(action, &vte, pane_id, &top_level, &window);
                         return Propagation::Stop;
                     }
@@ -208,7 +214,7 @@ impl TmuxTerminal {
         output.extend_from_slice(empty_lines.to_string().as_bytes());
         output.push(b'A');
 
-        self.feed_output(output, false);
+        self.feed_output(output, true);
     }
 
     pub fn get_cols_or_rows(&self) -> (i64, i64) {
@@ -238,7 +244,9 @@ impl TmuxTerminal {
         if let Some(vte) = try_borrow_clone(&self.imp().vte) {
             if let Some(vadj) = vte.vadjustment() {
                 let bottom = (vadj.upper() - vadj.page_size()).max(vadj.lower());
-                vadj.set_value(bottom);
+                if (vadj.value() - bottom).abs() > 0.5 {
+                    vadj.set_value(bottom);
+                }
                 return;
             }
         }
@@ -248,7 +256,9 @@ impl TmuxTerminal {
         {
             let vadj = scrolled.vadjustment();
             let bottom = (vadj.upper() - vadj.page_size()).max(vadj.lower());
-            vadj.set_value(bottom);
+            if (vadj.value() - bottom).abs() > 0.5 {
+                vadj.set_value(bottom);
+            }
         }
     }
 

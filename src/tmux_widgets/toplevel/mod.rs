@@ -38,6 +38,12 @@ impl TmuxTopLevel {
         self.imp().terminals.borrow().len() as u32
     }
 
+    pub fn mark_all_terminals_synced(&self) {
+        for terminal in self.imp().terminals.borrow().iter() {
+            terminal.initial_output_finished();
+        }
+    }
+
     pub fn active_terminal(&self) -> Option<TmuxTerminal> {
         let imp = self.imp();
         let focused = imp.focused_terminal.get();
@@ -126,6 +132,9 @@ impl TmuxTopLevel {
         let terminals = self.imp().terminals.borrow();
         if let Some(terminal) = terminals.first() {
             let allocation = self.allocation();
+            if allocation.width() < 16 || allocation.height() < 16 {
+                return (0, 0);
+            }
             let (char_width, char_height) = terminal.get_char_width_height();
             let cols = ((allocation.width() - 2) / char_width.max(1)).max(2);
             let rows = ((allocation.height() - 2) / char_height.max(1)).max(2);

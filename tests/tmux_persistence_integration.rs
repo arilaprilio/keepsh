@@ -141,16 +141,16 @@ fn persistent_tabs_splits_and_reattach_survive_client_detach() {
     stdin2.flush().unwrap();
 
     let events = recv_until(&ev_rx2, Duration::from_secs(5), |ev| {
-        matches!(ev, TmuxEvent::InitialLayoutFinished)
+        matches!(ev, TmuxEvent::InitialLayoutSnapshot(_))
     });
 
-    let restored_layouts: Vec<_> = events
-        .iter()
-        .filter_map(|e| match e {
-            TmuxEvent::InitialLayout(l) => Some(l),
+    let restored_layouts = events
+        .into_iter()
+        .find_map(|e| match e {
+            TmuxEvent::InitialLayoutSnapshot(layouts) => Some(layouts),
             _ => None,
         })
-        .collect();
+        .expect("must receive atomic InitialLayoutSnapshot");
 
     assert_eq!(
         restored_layouts.len(),

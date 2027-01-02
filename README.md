@@ -201,6 +201,25 @@ Keepsh follows the XDG Base Directory Specification:
 
 ---
 
+## Debugging
+
+Run Keepsh with `DEBUG=1` to enable end-to-end diagnostic logging (startup environment, GTK/WSLg backend, CSS parsing errors, SSH handshake and negotiated algorithms, host key verification, credential storage backend, `tmux` control-mode commands/errors, tab/focus transitions, and panic backtraces):
+
+```bash
+# Standard debug logging
+DEBUG=1 ./keepsh
+
+# Verbose trace logging (includes libssh2 KEX/error tracing and raw I/O byte counts)
+DEBUG=2 ./keepsh
+
+# Also save debug output to a private log file (mode 0600)
+DEBUG=1 DEBUG_LOG=/tmp/keepsh-debug.log ./keepsh
+```
+
+Passwords, private key passphrases, terminal keystrokes, and clipboard payloads are never logged.
+
+---
+
 ## Development and Testing
 
 ```bash

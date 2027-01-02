@@ -1,5 +1,5 @@
 use gtk4::gdk::{Key, ModifierType};
-use log::debug;
+use log::{debug, trace};
 
 use crate::{
     helpers::TmuxError,
@@ -37,11 +37,22 @@ pub fn build_new_remote_tab_command(
 impl TmuxAPI {
     #[inline]
     pub(crate) fn send_event(&self, event: TmuxCommand, cmd: &str) -> Result<(), TmuxError> {
+        match &event {
+            TmuxCommand::Keypress => {
+                trace!("Sending tmux command: Keypress (<redacted>)");
+            }
+            TmuxCommand::ClipboardPaste => {
+                trace!("Sending tmux command: ClipboardPaste (<redacted>)");
+            }
+            other => {
+                debug!("Sending tmux command [{:?}]: {}", other, cmd);
+            }
+        }
+
         self.command_queue
             .send_blocking(event)
             .map_err(|_| TmuxError::EventChannelClosed)?;
 
-        debug!("Sending tmux command: {}", cmd);
         let mut line = String::with_capacity(cmd.len() + 1);
         line.push_str(cmd);
         line.push('\n');
@@ -69,18 +80,19 @@ impl TmuxAPI {
         self.send_event(event, &cmd)
     }
 
-    pub fn change_size(&self, cols: i32, rows: i32) -> Result<(), TmuxError> {
+    pub fn change_size(&self, cols: i32, rows: i32) -> Result<bool, TmuxError> {
         if cols <= 0 || rows <= 0 {
-            return Ok(());
+            return Ok(false);
         }
         if self.window_size.get() == (cols, rows) {
-            return Ok(());
+            return Ok(false);
         }
         self.window_size.replace((cols, rows));
 
         let event = TmuxCommand::ChangeSize(cols, rows);
         let cmd = format!("refresh-client -C {},{}", cols, rows);
-        self.send_event(event, &cmd)
+        self.send_event(event, &cmd)?;
+        Ok(true)
     }
 
     pub fn send_keypress(
@@ -89,12 +101,13 @@ impl TmuxAPI {
         keycode: u32,
         keyval: Key,
         state: ModifierType,
-    ) -> Result<(), TmuxError> {
+    ) -> Result<bool, TmuxError> {
         let mut cmd = format!("send-keys -t %{} -H", pane_id);
         if !gtk_key_to_tmux(&mut cmd, keycode, keyval, state) {
-            return Ok(());
+            return Ok(false);
         }
-        self.send_event(TmuxCommand::Keypress, &cmd)
+        self.send_event(TmuxCommand::Keypress, &cmd)?;
+        Ok(true)
     }
 
     /// Sends clipboard text safely using `send-keys -H` hex chunks, preventing tmux command injection.

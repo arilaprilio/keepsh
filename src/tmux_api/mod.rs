@@ -11,7 +11,7 @@ use enumflags2::{bitflags, BitFlags};
 use glib::JoinHandle;
 use gtk4::gio::spawn_blocking;
 use gtk4::Orientation;
-use log::{debug, warn};
+use log::{debug, info, trace, warn};
 use mio::{Token, Waker};
 use ssh2::DisconnectCode;
 use vmap::io::{Ring, SeqWrite};
@@ -96,10 +96,8 @@ pub enum TmuxCommand {
 #[derive(Debug)]
 pub enum TmuxEvent {
     ScrollOutput(u32, usize),
-    InitialLayout(LayoutSync),
-    InitialLayoutFinished,
-    SyncWindow(LayoutSync),
-    SyncWindowsFinished,
+    InitialLayoutSnapshot(Vec<LayoutSync>),
+    SyncWindowsSnapshot(Vec<LayoutSync>),
     InitialOutputFinished(u32),
     LayoutChanged(LayoutSync),
     Output(u32, Vec<u8>, bool),
@@ -107,6 +105,7 @@ pub enum TmuxEvent {
     PaneFocusChanged(u32, u32),
     TabFocusChanged(u32),
     TabNew(LayoutSync),
+    TabNewFailed(String),
     WindowAdded(u32),
     TabClosed(u32),
     TabRenamed(u32, String),
@@ -144,6 +143,8 @@ pub struct TmuxParserState {
     pub(crate) event_channel: Sender<TmuxEvent>,
     pub(crate) command_queue: Receiver<TmuxCommand>,
     pub(crate) current_command: Option<TmuxCommand>,
+    pub(crate) collected_layouts: Vec<LayoutSync>,
+    pub(crate) last_command_line: Option<String>,
     pub(crate) is_error: bool,
     pub(crate) result_line: usize,
     pub(crate) empty_line_count: usize,
@@ -159,6 +160,8 @@ impl TmuxParserState {
             command_queue: cmd_queue_receiver,
             event_channel: tmux_event_sender,
             current_command: None,
+            collected_layouts: Vec::new(),
+            last_command_line: None,
             is_error: false,
             ssh_target,
             result_line: 0,
@@ -177,7 +180,7 @@ pub fn build_remote_tmux_attach_command(
     validate_tmux_identifier(session_name).map_err(IvyError::TmuxSpawnFailed)?;
 
     let mut cmd = format!(
-        "tmux -L {} -2 -C new-session -A -s {}",
+        "env TERM=xterm-256color COLORTERM=truecolor tmux -L {} -2 -C new-session -A -s {}",
         posix_single_quote(socket_name),
         posix_single_quote(session_name)
     );
@@ -205,9 +208,6 @@ impl TmuxAPI {
         let (tmux_event_sender, tmux_event_receiver) = async_channel::unbounded();
         let (cmd_queue_sender, cmd_queue_receiver) = async_channel::unbounded();
         let stop_flag = Arc::new(AtomicBool::new(false));
-
-        // tmux control mode emits an initial %begin/%end pair on attach.
-        let _ = cmd_queue_sender.send_blocking(TmuxCommand::Init);
 
         let (outgoing, waker) = spawn_remote_tmux(
             TMUX_SOCKET_NAME,
@@ -291,9 +291,11 @@ fn drain_stream_into_ring<R: Read>(
 
         match read_into_ringbuffer(stream, ring_buffer) {
             Ok(0) => {
+                debug!("tmux stdout reached EOF");
                 return Err(TmuxError::SshClosed);
             }
-            Ok(_) => {
+            Ok(n) => {
+                trace!("Read {} bytes from remote tmux stdout", n);
                 tmux_parse_data(state, ring_buffer)?;
             }
             Err(e) if e.kind() == ErrorKind::WouldBlock => break,
@@ -330,6 +332,7 @@ fn spawn_remote_tmux(
     let (out_tx, out_rx) = mpsc::channel::<OutgoingMsg>();
 
     let command = build_remote_tmux_attach_command(socket_name, session_name, startup_directory)?;
+    info!("Spawning remote tmux control mode: {}", command);
     let mut channel = session
         .channel_session()
         .map_err(|err| IvyError::TmuxSpawnFailed(err.to_string()))?;
@@ -342,6 +345,7 @@ fn spawn_remote_tmux(
     // Move session and channel exclusively onto one I/O thread: libssh2 sessions are not
     // thread-safe for concurrent read/write across threads.
     spawn_blocking(move || {
+        debug!("SSH tmux I/O thread started for {}", target_label);
         let mut ssh_stdin = channel.stream(0);
         let mut ssh_stdout = channel.stream(0);
         let mut ssh_stderr = channel.stderr();
@@ -402,10 +406,17 @@ fn spawn_remote_tmux(
                     match ssh_stdin.write(front) {
                         Ok(0) => return Err(TmuxError::SshClosed),
                         Ok(n) => {
+                            trace!("Wrote {} bytes to remote tmux stdin", n);
                             pending.drain(..n);
                             wrote_any = true;
                         }
-                        Err(e) if e.kind() == ErrorKind::WouldBlock => break,
+                        Err(e) if e.kind() == ErrorKind::WouldBlock => {
+                            trace!(
+                                "SSH stdin WouldBlock ({} bytes still queued)",
+                                pending.len()
+                            );
+                            break;
+                        }
                         Err(e) if e.kind() == ErrorKind::Interrupted => continue,
                         Err(e) => return Err(TmuxError::WriteFailed(e.to_string())),
                     }
@@ -448,6 +459,14 @@ fn spawn_remote_tmux(
                 return;
             }
 
+            if pending_write.is_empty()
+                && detach_deadline.is_none()
+                && last_keepalive_tick.elapsed() >= Duration::from_secs(1)
+            {
+                last_keepalive_tick = Instant::now();
+                let _ = session.keepalive_send();
+            }
+
             if let Err(err) = drain_incoming(&mut state, &mut ring_buffer) {
                 report_disconnect(err);
                 disconnect_session(&session);
@@ -456,20 +475,17 @@ fn spawn_remote_tmux(
 
             if let Some(deadline) = detach_deadline {
                 if pending_write.is_empty() || Instant::now() >= deadline {
+                    debug!(
+                        "SSH tmux I/O thread detaching cleanly (remaining_bytes={})",
+                        pending_write.len()
+                    );
                     disconnect_session(&session);
                     return;
                 }
             } else if stop_flag.load(Ordering::Relaxed) && pending_write.is_empty() {
+                debug!("SSH tmux I/O thread stopped via stop_flag");
                 disconnect_session(&session);
                 return;
-            }
-
-            if pending_write.is_empty()
-                && detach_deadline.is_none()
-                && last_keepalive_tick.elapsed() >= Duration::from_secs(1)
-            {
-                last_keepalive_tick = Instant::now();
-                let _ = session.keepalive_send();
             }
 
             let wait_ms = if pending_write.is_empty() { 50 } else { 10 };
@@ -536,7 +552,6 @@ pub fn spawn_test_local_tmux(
 
     let (ev_tx, ev_rx) = async_channel::unbounded();
     let (cmd_tx, cmd_rx) = async_channel::unbounded();
-    let _ = cmd_tx.send_blocking(TmuxCommand::Init);
 
     let mut command = Command::new("tmux");
     if let Some(dir) = tmux_tmpdir {
@@ -603,7 +618,7 @@ mod tests {
         .unwrap();
         assert_eq!(
             cmd,
-            "tmux -L 'keepsh' -2 -C new-session -A -s 'keepsh_1234567890ab' -c '/srv/my app'\\''s dir'"
+            "env TERM=xterm-256color COLORTERM=truecolor tmux -L 'keepsh' -2 -C new-session -A -s 'keepsh_1234567890ab' -c '/srv/my app'\\''s dir'"
         );
     }
 

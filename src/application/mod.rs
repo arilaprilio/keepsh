@@ -6,7 +6,7 @@ use gtk4::gdk::Display;
 use gtk4::CssProvider;
 use libadwaita::subclass::prelude::*;
 use libadwaita::{gio, glib, prelude::*, ColorScheme, PreferencesWindow, StyleManager};
-use log::debug;
+use log::{debug, warn};
 use uuid::Uuid;
 
 use crate::config::{AppearanceMode, APPLICATION_ID};
@@ -38,6 +38,14 @@ impl IvyApplication {
 
     pub fn init_css_provider(&self) {
         let css_provider = CssProvider::new();
+        css_provider.connect_parsing_error(|_, section, error| {
+            warn!(
+                "GTK CSS parsing error at {}:{} ({})",
+                section.start_location().lines() + 1,
+                section.start_location().line_chars() + 1,
+                error
+            );
+        });
         self.parse_css(&css_provider);
 
         if let Some(display) = Display::default() {
@@ -46,6 +54,13 @@ impl IvyApplication {
                 &css_provider,
                 gtk4::STYLE_PROVIDER_PRIORITY_APPLICATION,
             );
+            debug!(
+                "CSS provider attached to display '{}' (backend={:?})",
+                display.name(),
+                display.backend()
+            );
+        } else {
+            warn!("No default GDK display found while initializing CSS provider");
         }
 
         self.imp().css_provider.replace(Some(css_provider));

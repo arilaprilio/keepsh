@@ -53,6 +53,10 @@ pub fn store_secret(
         match libsecret_ffi::store(profile_id, profile_name, kind, secret) {
             Ok(()) => {
                 stored_in_secret_service = true;
+                debug!(
+                    "Stored {:?} credential for profile {} in Linux Secret Service",
+                    kind, profile_id
+                );
                 // Keep Secret Service as the primary store when available.
                 let _ = vault::clear(profile_id, kind);
             }
@@ -69,12 +73,20 @@ pub fn store_secret(
     let _ = profile_name;
 
     if !stored_in_secret_service {
-        if let Err(err) = vault::store(profile_id, kind, secret) {
-            warn!(
-                "Encrypted local vault store failed ({}); keeping credential in memory for this session only",
-                err
-            );
-            return Err(err);
+        match vault::store(profile_id, kind, secret) {
+            Ok(()) => {
+                debug!(
+                    "Stored {:?} credential for profile {} in encrypted local vault",
+                    kind, profile_id
+                );
+            }
+            Err(err) => {
+                warn!(
+                    "Encrypted local vault store failed ({}); keeping credential in memory for this session only",
+                    err
+                );
+                return Err(err);
+            }
         }
     }
 
@@ -86,6 +98,10 @@ pub fn lookup_secret(profile_id: Uuid, kind: SecretKind) -> Option<String> {
     {
         match libsecret_ffi::lookup(profile_id, kind) {
             Ok(Some(secret)) => {
+                debug!(
+                    "Loaded {:?} credential for profile {} from Linux Secret Service",
+                    kind, profile_id
+                );
                 if let Ok(mut guard) = runtime_cache().lock() {
                     guard.insert((profile_id, kind), secret.clone());
                 }
@@ -108,12 +124,22 @@ pub fn lookup_secret(profile_id: Uuid, kind: SecretKind) -> Option<String> {
 
     match vault::lookup(profile_id, kind) {
         Ok(Some(secret)) => {
+            debug!(
+                "Loaded {:?} credential for profile {} from encrypted local vault",
+                kind, profile_id
+            );
             if let Ok(mut guard) = runtime_cache().lock() {
                 guard.insert((profile_id, kind), secret.clone());
             }
             Some(secret)
         }
-        Ok(None) => None,
+        Ok(None) => {
+            debug!(
+                "No saved {:?} credential found for profile {}",
+                kind, profile_id
+            );
+            None
+        }
         Err(err) => {
             warn!("Encrypted local vault lookup failed: {}", err);
             None

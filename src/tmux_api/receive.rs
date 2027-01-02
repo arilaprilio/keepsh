@@ -1,7 +1,7 @@
 use std::{io::BufRead, str::from_utf8};
 
 use async_channel::Sender;
-use log::{debug, warn};
+use log::{debug, trace, warn};
 use vmap::io::Ring;
 
 use crate::{
@@ -104,6 +104,19 @@ fn parse_prefixed_id(bytes: &[u8], sigil: u8) -> Option<(u32, usize)> {
     Some((id, offset + digits))
 }
 
+/// Parses the `flags` field of `%begin <time> <num> <flags>`.
+/// In tmux control mode, `flags == 0` marks server-initiated / attach / `.tmux.conf`
+/// guard blocks that do NOT correspond to client-sent commands on stdin; `flags == 1`
+/// marks responses to commands sent by our client.
+fn parse_begin_flags(buffer: &[u8]) -> Option<u32> {
+    let text = from_utf8(buffer).ok()?;
+    let mut parts = text.split_whitespace();
+    let _tag = parts.next()?; // %begin
+    let _time = parts.next()?;
+    let _num = parts.next()?;
+    parts.next()?.parse::<u32>().ok()
+}
+
 pub fn tmux_parse_line(state: &mut TmuxParserState, buffer: &[u8]) -> Result<usize, TmuxError> {
     if buffer.is_empty() {
         if matches!(state.current_command, Some(TmuxCommand::InitialOutput(_))) {
@@ -121,20 +134,16 @@ pub fn tmux_parse_line(state: &mut TmuxParserState, buffer: &[u8]) -> Result<usi
         && !buffer.starts_with(b"%error ")
         && buffer != b"%error"
     {
+        if !matches!(state.current_command, Some(TmuxCommand::InitialOutput(_))) {
+            state.last_command_line = Some(String::from_utf8_lossy(buffer).into_owned());
+        }
         if state.is_error {
             warn!(
                 "tmux command error line: {}",
                 String::from_utf8_lossy(buffer)
             );
-        } else if let Some(command) = &state.current_command {
-            tmux_command_result(
-                command,
-                buffer,
-                state.result_line,
-                state.empty_line_count,
-                event_channel,
-                &state.ssh_target,
-            )?;
+        } else {
+            tmux_command_result(state, buffer)?;
         }
 
         state.result_line += 1;
@@ -149,24 +158,45 @@ pub fn tmux_parse_line(state: &mut TmuxParserState, buffer: &[u8]) -> Result<usi
                 .and_then(|s| s.strip_prefix(b" "))
                 .unwrap_or(&[]);
             let output = parse_escaped_output(payload, false, 0);
+            trace!("tmux %output pane=%{} bytes={}", pane_id, output.len());
             receive_event(event_channel, TmuxEvent::Output(pane_id, output, false))?;
         }
     } else if buffer.starts_with(b"%begin ") || buffer == b"%begin" {
-        match state.command_queue.try_recv() {
-            Ok(cmd) => state.current_command = Some(cmd),
-            Err(_) => {
-                // Unexpected %begin (for example, initial tmux attach banner); consume safely.
-                state.current_command = Some(TmuxCommand::Ignored);
+        let flags = parse_begin_flags(buffer);
+        if flags == Some(0) {
+            // Server-initiated / attach / .tmux.conf block: never pop client command_queue!
+            trace!("tmux %begin (flags=0, server-initiated); keeping client command queue intact");
+            state.current_command = Some(TmuxCommand::Ignored);
+        } else {
+            match state.command_queue.try_recv() {
+                Ok(cmd) => {
+                    trace!("tmux %begin (flags={:?}) matched command {:?}", flags, cmd);
+                    state.current_command = Some(cmd);
+                }
+                Err(_) => {
+                    debug!(
+                        "tmux %begin (flags={:?}) with empty command queue; treating as Ignored",
+                        flags
+                    );
+                    state.current_command = Some(TmuxCommand::Ignored);
+                }
             }
         }
+        state.collected_layouts.clear();
+        state.last_command_line = None;
         state.is_error = false;
         state.result_line = 0;
         state.empty_line_count = 0;
     } else if buffer.starts_with(b"%end ") || buffer == b"%end" {
-        if let Some(current_command) = &state.current_command {
+        if let Some(current_command) = state.current_command.take() {
+            trace!(
+                "tmux %end for {:?} (lines={})",
+                current_command,
+                state.result_line
+            );
+            let layouts = std::mem::take(&mut state.collected_layouts);
             match current_command {
                 TmuxCommand::InitialOutput(pane_id) => {
-                    let pane_id = *pane_id;
                     receive_event(
                         event_channel,
                         TmuxEvent::ScrollOutput(pane_id, state.empty_line_count),
@@ -177,32 +207,55 @@ pub fn tmux_parse_line(state: &mut TmuxParserState, buffer: &[u8]) -> Result<usi
                     receive_event(event_channel, TmuxEvent::SizeChanged)?;
                 }
                 TmuxCommand::InitialLayout => {
-                    receive_event(event_channel, TmuxEvent::InitialLayoutFinished)?;
+                    receive_event(event_channel, TmuxEvent::InitialLayoutSnapshot(layouts))?;
                 }
                 TmuxCommand::SyncWindows => {
-                    receive_event(event_channel, TmuxEvent::SyncWindowsFinished)?;
+                    receive_event(event_channel, TmuxEvent::SyncWindowsSnapshot(layouts))?;
                 }
                 TmuxCommand::ClearScrollback(term_id) => {
-                    receive_event(event_channel, TmuxEvent::ScrollbackCleared(*term_id))?;
+                    receive_event(event_channel, TmuxEvent::ScrollbackCleared(term_id))?;
                 }
                 _ => {}
             }
         }
-        state.current_command = None;
+        state.collected_layouts.clear();
+        state.last_command_line = None;
         state.is_error = false;
         state.result_line = 0;
         state.empty_line_count = 0;
     } else if buffer.starts_with(b"%error ") || buffer == b"%error" {
+        let detail = state
+            .last_command_line
+            .take()
+            .unwrap_or_else(|| "remote tmux command failed".to_string());
         warn!(
-            "tmux reported error for command {:?}",
-            state.current_command
+            "tmux %error for command {:?}: {}",
+            state.current_command, detail
         );
-        if matches!(state.current_command, Some(TmuxCommand::InitialLayout)) {
-            let _ = receive_event(event_channel, TmuxEvent::InitialLayoutFinished);
-        } else if matches!(state.current_command, Some(TmuxCommand::SyncWindows)) {
-            let _ = receive_event(event_channel, TmuxEvent::SyncWindowsFinished);
+        if let Some(current_command) = state.current_command.take() {
+            match current_command {
+                TmuxCommand::InitialLayout => {
+                    let _ =
+                        receive_event(event_channel, TmuxEvent::InitialLayoutSnapshot(Vec::new()));
+                }
+                TmuxCommand::SyncWindows => {
+                    let _ =
+                        receive_event(event_channel, TmuxEvent::SyncWindowsSnapshot(Vec::new()));
+                }
+                TmuxCommand::InitialOutput(pane_id) => {
+                    // Always unblock pane sync even if capture-pane failed.
+                    let _ = receive_event(event_channel, TmuxEvent::InitialOutputFinished(pane_id));
+                }
+                TmuxCommand::ChangeSize(_, _) => {
+                    let _ = receive_event(event_channel, TmuxEvent::SizeChanged);
+                }
+                TmuxCommand::TabNew => {
+                    let _ = receive_event(event_channel, TmuxEvent::TabNewFailed(detail));
+                }
+                _ => {}
+            }
         }
-        state.current_command = None;
+        state.collected_layouts.clear();
         state.is_error = false;
         state.result_line = 0;
         state.empty_line_count = 0;
@@ -210,6 +263,10 @@ pub fn tmux_parse_line(state: &mut TmuxParserState, buffer: &[u8]) -> Result<usi
         if let Some((tab_id, used)) = parse_prefixed_id(rest, b'@') {
             if let Some(after_space) = rest.get(used..).and_then(|s| s.strip_prefix(b" ")) {
                 if let Some((pane_id, _)) = parse_prefixed_id(after_space, b'%') {
+                    debug!(
+                        "tmux %window-pane-changed tab=@{} pane=%{}",
+                        tab_id, pane_id
+                    );
                     receive_event(event_channel, TmuxEvent::PaneFocusChanged(tab_id, pane_id))?;
                 }
             }
@@ -219,12 +276,14 @@ pub fn tmux_parse_line(state: &mut TmuxParserState, buffer: &[u8]) -> Result<usi
         .or_else(|| buffer.strip_prefix(b"%unlinked-window-add "))
     {
         if let Some((tab_id, _)) = parse_prefixed_id(rest, b'@') {
+            debug!("tmux %window-add tab=@{}", tab_id);
             receive_event(event_channel, TmuxEvent::WindowAdded(tab_id))?;
         }
     } else if let Some(rest) = buffer.strip_prefix(b"%session-window-changed ") {
         if let Some((_, used)) = parse_prefixed_id(rest, b'$') {
             if let Some(after_space) = rest.get(used..).and_then(|s| s.strip_prefix(b" ")) {
                 if let Some((tab_id, _)) = parse_prefixed_id(after_space, b'@') {
+                    debug!("tmux %session-window-changed tab=@{}", tab_id);
                     receive_event(event_channel, TmuxEvent::TabFocusChanged(tab_id))?;
                 }
             }
@@ -234,11 +293,13 @@ pub fn tmux_parse_line(state: &mut TmuxParserState, buffer: &[u8]) -> Result<usi
         .or_else(|| buffer.strip_prefix(b"%unlinked-window-close "))
     {
         if let Some((tab_id, _)) = parse_prefixed_id(rest, b'@') {
+            debug!("tmux %window-close tab=@{}", tab_id);
             receive_event(event_channel, TmuxEvent::TabClosed(tab_id))?;
         }
     } else if let Some(rest) = buffer.strip_prefix(b"%layout-change ") {
         match parse_tmux_layout(rest) {
             Ok(layout_sync) => {
+                debug!("tmux %layout-change tab=@{}", layout_sync.tab_id);
                 receive_event(event_channel, TmuxEvent::LayoutChanged(layout_sync))?;
             }
             Err(err) => warn!("Ignoring malformed %layout-change: {}", err),
@@ -250,6 +311,7 @@ pub fn tmux_parse_line(state: &mut TmuxParserState, buffer: &[u8]) -> Result<usi
                 .and_then(|s| s.strip_prefix(b" "))
                 .unwrap_or(&[]);
             let name = String::from_utf8_lossy(name_bytes).into_owned();
+            debug!("tmux %session-changed id=${} name='{}'", id, name);
             receive_event(event_channel, TmuxEvent::SessionChanged(id, name))?;
         }
     } else if let Some(rest) = buffer
@@ -265,15 +327,16 @@ pub fn tmux_parse_line(state: &mut TmuxParserState, buffer: &[u8]) -> Result<usi
                 .chars()
                 .filter(|c| !c.is_control())
                 .collect();
+            debug!("tmux %window-renamed tab=@{} name='{}'", id, name);
             receive_event(event_channel, TmuxEvent::TabRenamed(id, name))?;
         }
     } else if let Some(rest) = buffer.strip_prefix(b"%exit") {
         let reason = from_utf8(rest).unwrap_or("").trim().to_string();
-        debug!("tmux %exit received: {}", reason);
+        debug!("tmux %exit received: '{}'", reason);
         receive_event(event_channel, TmuxEvent::Exit(reason))?;
         return Err(TmuxError::ExitEventReceived);
     } else {
-        debug!(
+        trace!(
             "Unhandled tmux notification: {}",
             String::from_utf8_lossy(buffer)
         );
@@ -282,29 +345,23 @@ pub fn tmux_parse_line(state: &mut TmuxParserState, buffer: &[u8]) -> Result<usi
     Ok(buffer.len())
 }
 
-fn tmux_command_result(
-    command: &TmuxCommand,
-    buffer: &[u8],
-    result_line: usize,
-    empty_lines: usize,
-    event_channel: &Sender<TmuxEvent>,
-    ssh_target: &Option<String>,
-) -> Result<(), TmuxError> {
+fn tmux_command_result(state: &mut TmuxParserState, buffer: &[u8]) -> Result<(), TmuxError> {
+    let Some(command) = &state.current_command else {
+        return Ok(());
+    };
+    let event_channel = &state.event_channel;
     match command {
         TmuxCommand::TabNew => match parse_tmux_layout(buffer) {
             Ok(layout_sync) => receive_event(event_channel, TmuxEvent::TabNew(layout_sync))?,
             Err(err) => warn!("Ignoring malformed TabNew layout: {}", err),
         },
-        TmuxCommand::InitialLayout => match parse_tmux_layout(buffer) {
-            Ok(layout_sync) => receive_event(event_channel, TmuxEvent::InitialLayout(layout_sync))?,
-            Err(err) => warn!("Ignoring malformed InitialLayout line: {}", err),
-        },
-        TmuxCommand::SyncWindows => match parse_tmux_layout(buffer) {
-            Ok(layout_sync) => receive_event(event_channel, TmuxEvent::SyncWindow(layout_sync))?,
-            Err(err) => warn!("Ignoring malformed SyncWindows line: {}", err),
+        TmuxCommand::InitialLayout | TmuxCommand::SyncWindows => match parse_tmux_layout(buffer) {
+            Ok(layout_sync) => state.collected_layouts.push(layout_sync),
+            Err(err) => warn!("Ignoring malformed window layout line: {}", err),
         },
         TmuxCommand::InitialOutput(pane_id) => {
-            let output = parse_escaped_output(buffer, result_line > 0, empty_lines);
+            let output =
+                parse_escaped_output(buffer, state.result_line > 0, state.empty_line_count);
             receive_event(event_channel, TmuxEvent::Output(*pane_id, output, true))?;
         }
         TmuxCommand::PaneCurrentPath(term_id) => {
@@ -316,7 +373,7 @@ fn tmux_command_result(
                             .and_then(|s| s.strip_prefix(b" "))
                             .unwrap_or(&[]);
                         if let Ok(path) = from_utf8(path_bytes) {
-                            open_editor(path, ssh_target);
+                            open_editor(path, &state.ssh_target);
                         }
                     }
                 }
@@ -362,6 +419,48 @@ mod tests {
         match ev_rx.try_recv().unwrap() {
             TmuxEvent::Output(12, bytes, false) => assert_eq!(bytes, b"hi\n"),
             _ => panic!("expected Output event"),
+        }
+    }
+
+    #[test]
+    fn server_initiated_begin_flags_zero_never_desyncs_client_command_queue() {
+        let (ev_tx, ev_rx) = async_channel::unbounded();
+        let (cmd_tx, cmd_rx) = async_channel::unbounded();
+        let mut state = TmuxParserState::new(ev_tx, cmd_rx, None);
+
+        // Client queued InitialLayout, then TabNew, while server emits two flags=0 blocks first.
+        cmd_tx.send_blocking(TmuxCommand::InitialLayout).unwrap();
+        cmd_tx.send_blocking(TmuxCommand::TabNew).unwrap();
+
+        for line in [
+            b"%begin 1700000000 1 0".as_slice(),
+            b"%end 1700000000 1 0",
+            b"%begin 1700000000 2 0",
+            b"some .tmux.conf message",
+            b"%end 1700000000 2 0",
+            b"%begin 1700000001 3 1",
+            b"@0 b25d,80x24,0,0,0 b25d,80x24,0,0,0  bash",
+            b"@1 b25e,80x24,0,0,1 b25e,80x24,0,0,1 * bash",
+            b"%end 1700000001 3 1",
+            b"%begin 1700000002 4 1",
+            b"create window failed",
+            b"%error 1700000002 4 1",
+        ] {
+            tmux_parse_line(&mut state, line).unwrap();
+        }
+
+        match ev_rx.try_recv().unwrap() {
+            TmuxEvent::InitialLayoutSnapshot(layouts) => {
+                assert_eq!(layouts.len(), 2);
+                assert_eq!(layouts[0].tab_id, 0);
+                assert_eq!(layouts[1].tab_id, 1);
+            }
+            other => panic!("expected InitialLayoutSnapshot, got {:?}", other),
+        }
+
+        match ev_rx.try_recv().unwrap() {
+            TmuxEvent::TabNewFailed(msg) => assert_eq!(msg, "create window failed"),
+            other => panic!("expected TabNewFailed, got {:?}", other),
         }
     }
 }

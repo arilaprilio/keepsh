@@ -6,16 +6,19 @@ use std::{
     io::{BufRead, BufReader, Read, Write},
     net::{SocketAddr, TcpStream as StdTcpStream, ToSocketAddrs},
     path::{Path, PathBuf},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use dirs::home_dir;
-use log::{debug, warn};
+use log::{debug, info, warn};
 use mio::{net::TcpStream as MioTcpStream, Events, Interest, Poll, Token};
-use ssh2::{DisconnectCode, MethodType, Prompt, Session};
+use ssh2::{DisconnectCode, MethodType, Prompt, Session, TraceFlags};
 use ssh2_config::{HostParams, ParseRule, SshConfig};
 
-use crate::profiles::{AuthMethod, VpsProfile, TMUX_SOCKET_NAME};
+use crate::{
+    debug as app_debug,
+    profiles::{AuthMethod, VpsProfile, TMUX_SOCKET_NAME},
+};
 
 pub use known_hosts::{HostKeyDetails, HostKeyStatus};
 pub use shell_escape::{
@@ -585,10 +588,21 @@ fn authenticate_session(
     req: &SshConnectRequest,
 ) -> Result<(), SshError> {
     let username = &target.username;
+    debug!(
+        "SSH auth starting for {}@{}:{} (method={:?}, key_files={}, has_password={}, has_passphrase={})",
+        username,
+        target.host,
+        target.port,
+        req.profile.auth_method,
+        target.identity_files.len(),
+        req.password.as_deref().is_some_and(|p| !p.is_empty()),
+        req.passphrase.as_deref().is_some_and(|p| !p.is_empty()),
+    );
 
     match req.profile.auth_method {
         AuthMethod::SshAgent => {
             session.userauth_agent(username).map_err(|err| {
+                warn!("SSH agent auth failed for '{}': {}", username, err);
                 SshError::AuthenticationFailed(format!(
                     "SSH agent authentication failed for '{}': {}",
                     username, err
@@ -602,6 +616,7 @@ fn authenticate_session(
                 &target.identity_files,
                 req.passphrase.as_deref(),
             )? {
+                warn!("SSH private key auth failed for '{}'", username);
                 return Err(SshError::AuthenticationFailed(format!(
                     "Private key authentication failed for '{}'.",
                     username
@@ -623,6 +638,7 @@ fn authenticate_session(
         }
         AuthMethod::Auto => {
             if session.userauth_agent(username).is_ok() && session.authenticated() {
+                debug!("SSH authenticated via SSH agent");
                 return Ok(());
             }
 
@@ -634,12 +650,14 @@ fn authenticate_session(
                     req.passphrase.as_deref(),
                 )?
             {
+                debug!("SSH authenticated via private key");
                 return Ok(());
             }
 
             if let Some(password) = req.password.as_deref().filter(|p| !p.is_empty()) {
                 authenticate_password_or_kbd(session, username, password)?;
             } else {
+                debug!("SSH Auto auth requires password prompt");
                 return Err(SshError::AuthRequired {
                     needs_password: true,
                     needs_passphrase: false,
@@ -653,11 +671,13 @@ fn authenticate_session(
     }
 
     if !session.authenticated() {
+        warn!("Server rejected SSH authentication for '{}'", username);
         return Err(SshError::AuthenticationFailed(
             "Server rejected SSH authentication.".to_string(),
         ));
     }
 
+    debug!("SSH authentication succeeded for '{}'", username);
     Ok(())
 }
 
@@ -848,27 +868,62 @@ fn handshake_once(
 
     let mut session =
         Session::new().map_err(|e| (SshError::HandshakeFailed(e.to_string()), None))?;
+    if app_debug::is_trace() {
+        session.trace(TraceFlags::ERROR | TraceFlags::KEX);
+    } else if app_debug::is_enabled() {
+        session.trace(TraceFlags::ERROR);
+    }
     let used_custom = configure_session(&mut session, params, apply_ssh_config_algos);
     session.set_timeout(timeout.as_millis().min(u32::MAX as u128) as u32);
     session.set_tcp_stream(mio_tcp);
     session.set_blocking(true);
 
+    let t0 = Instant::now();
     match session.handshake() {
-        Ok(()) => Ok((session, poll, events)),
-        Err(err) => Err((
-            SshError::HandshakeFailed(err.to_string()),
-            Some((err, session, used_custom)),
-        )),
+        Ok(()) => {
+            debug!(
+                "SSH handshake succeeded in {}ms (kex={:?}, hostkey={:?}, crypt={:?}, mac={:?})",
+                t0.elapsed().as_millis(),
+                session.methods(MethodType::Kex),
+                session.methods(MethodType::HostKey),
+                session.methods(MethodType::CryptCs),
+                session.methods(MethodType::MacCs),
+            );
+            Ok((session, poll, events))
+        }
+        Err(err) => {
+            warn!(
+                "SSH handshake failed after {}ms (custom_algos={}): {}",
+                t0.elapsed().as_millis(),
+                used_custom,
+                err
+            );
+            Err((
+                SshError::HandshakeFailed(err.to_string()),
+                Some((err, session, used_custom)),
+            ))
+        }
     }
 }
 
 fn establish_authenticated_session(
     req: &SshConnectRequest,
 ) -> Result<(ResolvedTarget, Session, Poll, Events), SshError> {
+    let total_t0 = Instant::now();
     let target = resolve_target(&req.profile)?;
     let timeout = Duration::from_secs(req.connect_timeout_secs.max(3) as u64);
+    info!(
+        "SSH connecting to {}@{}:{} (profile='{}', timeout={}s)",
+        target.username,
+        target.host,
+        target.port,
+        req.profile.name,
+        timeout.as_secs()
+    );
 
+    let tcp_t0 = Instant::now();
     let std_stream = connect_tcp_with_timeout(&target.host, target.port, timeout)?;
+    debug!("TCP connected in {}ms", tcp_t0.elapsed().as_millis());
 
     let (session, poll, events) = match handshake_once(std_stream, &target.params, timeout, true) {
         Ok(ok) => ok,
@@ -918,12 +973,22 @@ fn establish_authenticated_session(
     )
     .map_err(SshError::HandshakeFailed)?
     {
-        HostKeyStatus::Matched => {}
+        HostKeyStatus::Matched => {
+            debug!("SSH host key verified for {}", host_label);
+        }
         HostKeyStatus::Unknown(details) => {
+            debug!(
+                "SSH host key unknown for {} (type={}, fp={})",
+                host_label, details.key_type, details.fingerprint_sha256
+            );
             let _ = session.disconnect(Some(DisconnectCode::HostKeyNotVerifiable), "", None);
             return Err(SshError::HostKeyUnknown(host_label, Box::new(details)));
         }
         HostKeyStatus::Mismatched(details) => {
+            warn!(
+                "SSH host key MISMATCH for {} (type={}, fp={})",
+                host_label, details.key_type, details.fingerprint_sha256
+            );
             let _ = session.disconnect(Some(DisconnectCode::HostKeyNotVerifiable), "", None);
             return Err(SshError::HostKeyMismatch(host_label, Box::new(details)));
         }
@@ -940,6 +1005,14 @@ fn establish_authenticated_session(
     if keepalive > 0 {
         session.set_keepalive(true, keepalive);
     }
+    info!(
+        "SSH session ready for {}@{}:{} in {}ms (keepalive={}s)",
+        target.username,
+        target.host,
+        target.port,
+        total_t0.elapsed().as_millis(),
+        keepalive
+    );
 
     Ok((target, session, poll, events))
 }
@@ -947,7 +1020,16 @@ fn establish_authenticated_session(
 pub fn connect_and_probe(req: &SshConnectRequest) -> Result<(SSHData, RemoteTmuxProbe), SshError> {
     let (target, session, poll, events) = establish_authenticated_session(req)?;
     let session_name = req.profile.tmux_session_name();
+    let probe_t0 = Instant::now();
     let probe = probe_remote_tmux(&session, &session_name)?;
+    debug!(
+        "Remote tmux probe finished in {}ms (version='{}', session_exists={}, windows={}, os={:?})",
+        probe_t0.elapsed().as_millis(),
+        probe.tmux_version,
+        probe.session_exists,
+        probe.window_count,
+        probe.os_id,
+    );
 
     let target_label = format!("{}@{}:{}", target.username, target.host, target.port);
     Ok((

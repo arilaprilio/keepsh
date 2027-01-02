@@ -1,17 +1,17 @@
 mod imp;
 mod tmux;
 
-use std::rc::Rc;
+use std::{rc::Rc, time::Duration};
 
 use glib::{subclass::types::ObjectSubclassIsExt, Object, Propagation};
 use gtk4::{
     gdk::Key, pango::EllipsizeMode, Align, Box, Button, EventControllerKey, EventControllerScroll,
     EventControllerScrollFlags, Image, Label, MenuButton, Orientation, PackType, PolicyType,
-    Popover, ScrolledWindow, SearchBar, SearchEntry, Separator, Stack, ToggleButton,
+    Popover, ScrolledWindow, SearchBar, SearchEntry, Separator, Spinner, Stack, ToggleButton,
     WindowControls, WindowHandle,
 };
 use libadwaita::{gio, glib, prelude::*, ApplicationWindow, Banner, StatusPage, TabBar, TabView};
-use log::debug;
+use log::{debug, info, warn};
 use tmux::TmuxInitState;
 use uuid::Uuid;
 
@@ -351,10 +351,18 @@ impl IvyTmuxWindow {
         nav_box.append(&prev_tab_btn);
         nav_box.append(&next_tab_btn);
 
+        let new_tab_spinner = Spinner::builder()
+            .spinning(false)
+            .visible(false)
+            .valign(Align::Center)
+            .tooltip_text("Creating remote tab on VPS...")
+            .build();
+
         let new_tab_btn = Button::builder()
             .icon_name("tab-new-symbolic")
             .tooltip_text("New persistent tab (Ctrl+Shift+T)")
             .focus_on_click(false)
+            .sensitive(false)
             .css_classes(["chrome_btn", "tab_new_btn"])
             .build();
         new_tab_btn.connect_clicked(glib::clone!(
@@ -499,6 +507,7 @@ impl IvyTmuxWindow {
             .spacing(6)
             .valign(Align::Center)
             .build();
+        tab_strip_actions.append(&new_tab_spinner);
         tab_strip_actions.append(&new_tab_btn);
         tab_strip_actions.append(&tab_switcher_btn);
 
@@ -677,6 +686,8 @@ impl IvyTmuxWindow {
         imp.tab_count_label.replace(Some(tab_count_label));
         imp.prev_tab_btn.replace(Some(prev_tab_btn));
         imp.next_tab_btn.replace(Some(next_tab_btn));
+        imp.new_tab_btn.replace(Some(new_tab_btn));
+        imp.new_tab_spinner.replace(Some(new_tab_spinner));
         imp.tab_switcher_popover.replace(Some(tab_switcher_popover));
         imp.tab_switcher_list.replace(Some(tab_switcher_list));
         imp.tab_switcher_search.replace(Some(tab_switcher_search));
@@ -709,6 +720,7 @@ impl IvyTmuxWindow {
                 }
                 if let Some(event) = ctl.current_event() {
                     if let Some(action) = app.handle_keyboard_event(event) {
+                        debug!("Workspace shortcut triggered: {:?}", action);
                         match action {
                             KeyboardAction::Reconnect => {
                                 window.reconnect_now();
@@ -883,6 +895,88 @@ impl IvyTmuxWindow {
         }
         if let Some(next) = try_borrow_clone(&imp.next_tab_btn) {
             next.set_sensitive(can_step);
+        }
+        if let Some(new_btn) = try_borrow_clone(&imp.new_tab_btn) {
+            let ready = imp.tmux.borrow().is_some()
+                && imp.init_layout_finished.get() != TmuxInitState::SyncingLayout
+                && !imp.pending_new_tab.get();
+            new_btn.set_sensitive(ready);
+        }
+    }
+
+    pub(super) fn set_new_tab_pending(&self, pending: bool) {
+        let imp = self.imp();
+        imp.pending_new_tab.set(pending);
+        let gen = imp.pending_new_tab_gen.get().wrapping_add(1);
+        imp.pending_new_tab_gen.set(gen);
+
+        if let Some(spinner) = try_borrow_clone(&imp.new_tab_spinner) {
+            spinner.set_visible(pending);
+            spinner.set_spinning(pending);
+        }
+        if let Some(btn) = try_borrow_clone(&imp.new_tab_btn) {
+            btn.set_tooltip_text(Some(if pending {
+                "Waiting for remote VPS to create tab..."
+            } else {
+                "New persistent tab (Ctrl+Shift+T)"
+            }));
+        }
+        self.update_tab_strip_controls();
+
+        if pending {
+            // Safety release if the VPS stalls or drops the new-window reply.
+            glib::spawn_future_local(glib::clone!(
+                #[weak(rename_to = window)]
+                self,
+                async move {
+                    glib::timeout_future(Duration::from_secs(8)).await;
+                    if window.imp().pending_new_tab.get()
+                        && window.imp().pending_new_tab_gen.get() == gen
+                    {
+                        warn!(
+                            "Timed out waiting 8s for remote new-window reply on '{}'; unlocking new-tab button and syncing windows",
+                            window.profile().name
+                        );
+                        window.set_new_tab_pending(false);
+                        window.request_sync_windows();
+                    }
+                }
+            ));
+        }
+    }
+
+    pub(super) fn request_initial_layout_once(&self) {
+        let imp = self.imp();
+        if imp.initial_layout_requested.replace(true) {
+            return;
+        }
+        if let Some(tmux) = get_tmux_ref(self) {
+            debug!(
+                "Requesting authoritative initial tmux window list for '{}'",
+                self.profile().name
+            );
+            if let Err(err) = tmux.get_initial_layout() {
+                self.handle_transport_error(&err.to_string());
+            }
+        }
+    }
+
+    pub(super) fn request_sync_windows(&self) {
+        let imp = self.imp();
+        if imp.init_layout_finished.get() == TmuxInitState::SyncingLayout {
+            return;
+        }
+        if imp.sync_in_flight.replace(true) {
+            debug!("Skipping duplicate sync_windows request while one is already in flight");
+            return;
+        }
+        if let Some(tmux) = get_tmux_ref(self) {
+            if let Err(err) = tmux.sync_windows() {
+                imp.sync_in_flight.set(false);
+                self.handle_transport_error(&err.to_string());
+            }
+        } else {
+            imp.sync_in_flight.set(false);
         }
     }
 
@@ -1092,7 +1186,16 @@ impl IvyTmuxWindow {
 
     pub fn set_connection_state(&self, state: ConnectionState, detail: Option<&str>) {
         let imp = self.imp();
-        imp.connection_state.set(state);
+        let prev = imp.connection_state.replace(state);
+        if prev != state || detail.is_some() {
+            info!(
+                "Workspace '{}' state: {:?} -> {:?}{}",
+                self.profile().name,
+                prev,
+                state,
+                detail.map(|d| format!(" ({})", d)).unwrap_or_default()
+            );
+        }
 
         if let Some(dot) = try_borrow_clone(&imp.status_dot) {
             for cls in [
@@ -1380,6 +1483,7 @@ impl IvyTmuxWindow {
     }
 
     fn on_ssh_error(&self, err: SshError) {
+        warn!("Workspace '{}' SSH error: {}", self.profile().name, err);
         let profile = self.profile();
         match err {
             SshError::HostKeyUnknown(_, details) => {
@@ -1570,26 +1674,70 @@ impl IvyTmuxWindow {
         let imp = self.imp();
         imp.init_layout_finished
             .replace(TmuxInitState::SyncingLayout);
-        imp.seen_layout_tabs.borrow_mut().clear();
+        imp.initial_layout_requested.set(false);
+        imp.sync_in_flight.set(false);
+        self.set_new_tab_pending(false);
+
+        let sync_gen = imp.layout_sync_gen.get().wrapping_add(1);
+        imp.layout_sync_gen.set(sync_gen);
 
         // Mark existing terminals unsynced so reconnect refreshes clean screen state.
         for sorted in imp.terminals.borrow().iter() {
             sorted.terminal.reset_for_resync();
         }
 
+        if self.tab_count() == 0 {
+            if let Some(page) = try_borrow_clone(&imp.status_page) {
+                page.set_title(&format!("Loading {}...", self.profile().name));
+                page.set_description(Some(
+                    "Attached to remote tmux session. Synchronizing persistent tabs...",
+                ));
+            }
+        }
+
         match TmuxAPI::new_remote(tmux_session, startup_dir, ssh_data, self) {
             Ok(tmux) => {
                 imp.tmux.replace(Some(Rc::new(tmux)));
-                if let Some(tmux) = get_tmux_ref(self) {
-                    if let Err(err) = tmux.get_initial_layout() {
-                        self.handle_transport_error(&err.to_string());
-                        return;
+                self.update_tab_strip_controls();
+
+                // Wait for tmux's %session-changed notification to send list-windows,
+                // with fallback timers for slow/laggy VPS startup.
+                glib::spawn_future_local(glib::clone!(
+                    #[weak(rename_to = window)]
+                    self,
+                    async move {
+                        glib::timeout_future(Duration::from_millis(1500)).await;
+                        let imp = window.imp();
+                        if imp.layout_sync_gen.get() != sync_gen
+                            || imp.init_layout_finished.get() != TmuxInitState::SyncingLayout
+                        {
+                            return;
+                        }
+                        if !imp.initial_layout_requested.get() {
+                            debug!(
+                                "No %session-changed within 1.5s; sending fallback list-windows"
+                            );
+                            window.request_initial_layout_once();
+                        }
+
+                        glib::timeout_future(Duration::from_millis(5000)).await;
+                        let imp = window.imp();
+                        if imp.layout_sync_gen.get() != sync_gen
+                            || imp.init_layout_finished.get() != TmuxInitState::SyncingLayout
+                        {
+                            return;
+                        }
+                        warn!(
+                            "Initial tmux layout still pending after 6.5s on '{}'; retrying list-windows",
+                            window.profile().name
+                        );
+                        if let Some(tmux) = get_tmux_ref(&window) {
+                            if let Err(err) = tmux.get_initial_layout() {
+                                window.handle_transport_error(&err.to_string());
+                            }
+                        }
                     }
-                }
-                if let Some(stack) = try_borrow_clone(&imp.content_stack) {
-                    stack.set_visible_child_name("terminal");
-                }
-                self.set_connection_state(ConnectionState::Connected, None);
+                ));
             }
             Err(err) => {
                 self.set_connection_state(
@@ -1606,6 +1754,9 @@ impl IvyTmuxWindow {
             return;
         }
         imp.tmux.take();
+        imp.sync_in_flight.set(false);
+        self.set_new_tab_pending(false);
+        self.update_tab_strip_controls();
         self.schedule_reconnect(reason);
     }
 
@@ -1705,15 +1856,44 @@ impl IvyTmuxWindow {
     }
 
     pub fn create_new_remote_tab(&self) {
+        let imp = self.imp();
         let Some(tmux) = get_tmux_ref(self) else {
+            warn!(
+                "Ignoring create_new_remote_tab for '{}': tmux not connected (state={:?})",
+                self.profile().name,
+                self.connection_state()
+            );
             return;
         };
+        if imp.init_layout_finished.get() == TmuxInitState::SyncingLayout {
+            debug!(
+                "Ignoring create_new_remote_tab for '{}': initial layout still syncing",
+                self.profile().name
+            );
+            return;
+        }
+        if imp.pending_new_tab.get() {
+            debug!(
+                "Ignoring duplicate create_new_remote_tab for '{}': previous request still awaiting remote VPS",
+                self.profile().name
+            );
+            return;
+        }
         let inherit_cwd = self
             .app()
             .map(|a| a.get_workspace_defaults().inherit_remote_cwd)
             .unwrap_or(true);
         let fallback_dir = self.profile().startup_directory;
+        debug!(
+            "Requesting new remote tab for '{}' (inherit_cwd={}, fallback_dir={:?})",
+            self.profile().name,
+            inherit_cwd,
+            fallback_dir
+        );
+        self.set_new_tab_pending(true);
         if let Err(err) = tmux.new_remote_tab(inherit_cwd, fallback_dir.as_deref()) {
+            warn!("Failed to send new_remote_tab command: {}", err);
+            self.set_new_tab_pending(false);
             self.handle_transport_error(&err.to_string());
         }
     }

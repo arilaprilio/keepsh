@@ -683,6 +683,12 @@ impl VpsManagerWindow {
                 let result = gio::spawn_blocking(move || probe_workspace_status(&req)).await;
                 let status = match result {
                     Ok(Ok(probe)) => {
+                        log::debug!(
+                            "Status probe succeeded for {}: session_exists={} windows={}",
+                            id,
+                            probe.session_exists,
+                            probe.window_count
+                        );
                         if let Some(app) = window.app() {
                             let mut meta = app.workspace_metadata(id);
                             if probe.os_pretty_name.is_some() {
@@ -699,12 +705,15 @@ impl VpsManagerWindow {
                             error: None,
                         }
                     }
-                    Ok(Err(err)) => ProbedStatus {
-                        live_tab_count: None,
-                        os_name: None,
-                        probing: false,
-                        error: Some(err.to_string()),
-                    },
+                    Ok(Err(err)) => {
+                        log::warn!("Status probe failed for {}: {}", id, err);
+                        ProbedStatus {
+                            live_tab_count: None,
+                            os_name: None,
+                            probing: false,
+                            error: Some(err.to_string()),
+                        }
+                    }
                     Err(_) => ProbedStatus {
                         live_tab_count: None,
                         os_name: None,
